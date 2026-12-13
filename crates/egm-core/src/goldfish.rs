@@ -21,11 +21,15 @@ pub enum Stage {
     ZoomOut,
     Readiness,
     Invariants,
+    /// Upstream EGM's Codebase Details Goldfish: checks what the doc says about the
+    /// existing code against the files it links. Off by default (`set-review --codebase-details`).
+    CodebaseDetails,
 }
 
 /// Run order. Zoom-out sits after the critic so alarm numbering for the
-/// original stages is unchanged when it finds nothing blocking.
-pub const STAGES: [Stage; 5] = [Stage::Comprehension, Stage::Critic, Stage::ZoomOut, Stage::Readiness, Stage::Invariants];
+/// original stages is unchanged when it finds nothing blocking; codebase-details
+/// comes last for the same reason.
+pub const STAGES: [Stage; 6] = [Stage::Comprehension, Stage::Critic, Stage::ZoomOut, Stage::Readiness, Stage::Invariants, Stage::CodebaseDetails];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -107,6 +111,8 @@ pub struct Review {
     pub cross_critic: Option<Critic>,
     #[serde(default)]
     pub zoom_out: Option<Critic>,
+    #[serde(default)]
+    pub codebase_details: Option<Critic>,
     pub readiness: Option<Readiness>,
     /// Every readiness reader's answer when several vote (the first is `readiness`).
     #[serde(default)]
@@ -178,6 +184,7 @@ impl Review {
             critic: None,
             cross_critic: None,
             zoom_out: None,
+            codebase_details: None,
             readiness: None,
             readiness_votes: vec![],
             invariants: None,
@@ -238,7 +245,7 @@ impl Review {
     }
 }
 
-const SCHEMAS: [(Stage, &str, &str); 5] = [
+const SCHEMAS: [(Stage, &str, &str); 6] = [
     (
         Stage::Comprehension,
         "In your own words, state the problem the document solves, how the system works today in the area it changes, and the change it proposes. Paraphrase before you hunt for gaps: a section whose parts you cannot connect into a paraphrase is unclear even when every term in it is defined. List every point you could not determine from what you read, including undefined terms and assumed prerequisites; flag a term only when it is specific to this project and undefined, never a general engineering term. For each, name the section where you expected the answer and 1-3 search terms you looked for there.",
@@ -263,6 +270,11 @@ const SCHEMAS: [(Stage, &str, &str); 5] = [
         Stage::Invariants,
         "For each item under 'Acceptance criteria', restate it as a precise predicate over observable behavior, and name the test or check that would fail if the predicate were false.",
         r#"{"criteria": [{"criterion": "...", "predicate": "...", "check": "..."}]}"#,
+    ),
+    (
+        Stage::CodebaseDetails,
+        "Check every statement the document makes about how the existing code works today (files, functions, flags, constants, data formats, error handling) against the source files you read. Mark a finding Blocker only when the document states current behavior that the code contradicts, or says a file, function, field or flag exists now inside a file you read and it does not; quote the document's exact words in the quote field and name the file that contradicts it in cites. A claim about a file you were not given is not a contradiction: report it as Major and ask for the file to be linked. Behavior the change depends on that the document leaves out (validation, defaults, edge cases, failure handling in the code it touches) is Major; anything else is Nit. Files the Implementation map will create are not findings, and the map lists files without Create or Modify marks by design, so do not report that. Report only real problems; an empty list is a valid answer.",
+        r#"{"findings": [{"severity": "Blocker | Major | Nit", "issue": "...", "cites": "...", "quote": "...", "search_terms": ["..."]}]}"#,
     ),
 ];
 
@@ -385,6 +397,7 @@ fn stage_key(stage: Stage) -> &'static str {
         Stage::ZoomOut => "zoom_out",
         Stage::Readiness => "readiness",
         Stage::Invariants => "invariants",
+        Stage::CodebaseDetails => "codebase_details",
     }
 }
 
@@ -590,15 +603,15 @@ pub fn review(who: &Reviewers, doc: &Doc, root: &Path) -> Review {
     let reading_room = stage.as_ref().map(|s| s.files.clone()).unwrap_or_default();
     let agent_for = |st: Stage| match st {
         Stage::ZoomOut => (who.zoom.unwrap_or(who.critic), "goldfish-critic"),
-        Stage::Critic => (who.critic, "goldfish-critic"),
+        Stage::Critic | Stage::CodebaseDetails => (who.critic, "goldfish-critic"),
         _ => (who.reader, "goldfish"),
     };
     let run_stage = |st: Stage| {
         let (agent, role_name) = agent_for(st);
         run_one(agent, Role::Goldfish(st), stage_key(st), role_name, prompt(st, doc, root, agent.reads_files()), doc, room)
     };
-    let mut texts: [Option<String>; 5] = Default::default();
-    let mut ran = [false; 5];
+    let mut texts: [Option<String>; 6] = Default::default();
+    let mut ran = [false; 6];
     let mut calls: Vec<Call> = Vec::new();
     let idx = |st: Stage| STAGES.iter().position(|s| *s == st).expect("stage in STAGES");
 
@@ -606,7 +619,7 @@ pub fn review(who: &Reviewers, doc: &Doc, root: &Path) -> Review {
     // (or fails: a full review would be INCOMPLETE too).
     let votes = if who.mode == GoldfishMode::Parallel { who.votes.max(1) } else { 1 };
     let mut extra: Vec<Option<String>> = Vec::new();   // readiness readers after the first
-    let run_readiness = |texts: &mut [Option<String>; 5], ran: &mut [bool; 5], extra: &mut Vec<Option<String>>, calls: &mut Vec<Call>| {
+    let run_readiness = |texts: &mut [Option<String>; 6], ran: &mut [bool; 6], extra: &mut Vec<Option<String>>, calls: &mut Vec<Call>| {
         let outs: Vec<Outcome> = std::thread::scope(|s| {
             let hs: Vec<_> = (0..votes).map(|_| s.spawn(|| run_stage(Stage::Readiness))).collect();
             hs.into_iter().map(|h| h.join().expect("reviewer thread")).collect()
@@ -674,14 +687,15 @@ pub fn review(who: &Reviewers, doc: &Doc, root: &Path) -> Review {
 /// Turn the stage answers into alarms, ground and verify them, and decide the verdict.
 /// Returns whether the pass rule holds; with stages `skipped` that is never READY.
 #[allow(clippy::too_many_arguments)]
-fn finish(who: &Reviewers, doc: &Doc, root: &Path, texts: &[Option<String>; 5], ran: &[bool; 5], extra: &[Option<String>], mut calls: Vec<Call>, cross_out: Option<Outcome>, room: &Room, skipped: Vec<Stage>) -> (Review, bool) {
+fn finish(who: &Reviewers, doc: &Doc, root: &Path, texts: &[Option<String>; 6], ran: &[bool; 6], extra: &[Option<String>], mut calls: Vec<Call>, cross_out: Option<Outcome>, room: &Room, skipped: Vec<Stage>) -> (Review, bool) {
     let text = |st: Stage| texts[STAGES.iter().position(|s| *s == st).expect("stage in STAGES")].as_deref();
     let comprehension: Option<Comprehension> = text(Stage::Comprehension).and_then(parse);
     let critic: Option<Critic> = text(Stage::Critic).and_then(parse);
     let zoom_out: Option<Critic> = text(Stage::ZoomOut).and_then(parse);
     let readiness: Option<Readiness> = text(Stage::Readiness).and_then(parse);
     let invariants: Option<Invariants> = text(Stage::Invariants).and_then(parse);
-    let got = [comprehension.is_some(), critic.is_some(), zoom_out.is_some(), readiness.is_some(), invariants.is_some()];
+    let codebase_details: Option<Critic> = text(Stage::CodebaseDetails).and_then(parse);
+    let got = [comprehension.is_some(), critic.is_some(), zoom_out.is_some(), readiness.is_some(), invariants.is_some(), codebase_details.is_some()];
     // Only a stage that ran can fail; a skipped one is listed in `skipped`.
     let mut failed: Vec<Stage> = STAGES.iter().enumerate().filter(|(i, _)| ran[*i] && !got[*i]).map(|(_, s)| *s).collect();
     // Every readiness reader must answer: a missing vote is a failed stage, never a pass.
@@ -706,6 +720,7 @@ fn finish(who: &Reviewers, doc: &Doc, root: &Path, texts: &[Option<String>; 5], 
             critic: critic.as_ref(),
             cross: cross_critic.as_ref(),
             zoom_out: zoom_out.as_ref(),
+            codebase_details: codebase_details.as_ref(),
         },
         &crate::steps::size_alarms(doc, who.limits),
     );
@@ -798,6 +813,7 @@ fn finish(who: &Reviewers, doc: &Doc, root: &Path, texts: &[Option<String>; 5], 
     review.critic = critic;
     review.cross_critic = cross_critic;
     review.zoom_out = zoom_out;
+    review.codebase_details = codebase_details;
     if n_votes > 1 {
         review.readiness_votes = readiness.iter().cloned().chain(others).collect();
     }
@@ -853,10 +869,11 @@ pub struct StageAnswers<'a> {
     pub critic: Option<&'a Critic>,
     pub cross: Option<&'a Critic>,
     pub zoom_out: Option<&'a Critic>,
+    pub codebase_details: Option<&'a Critic>,
 }
 
 pub fn collect_alarms(missing_sections: &[String], unchecked: &[String], answers: StageAnswers, oversized: &[String]) -> Vec<Alarm> {
-    let StageAnswers { comprehension, readiness, critic, cross, zoom_out } = answers;
+    let StageAnswers { comprehension, readiness, critic, cross, zoom_out, codebase_details } = answers;
     let mut out: Vec<Alarm> = Vec::new();
     let mut push = |source: Source, kind: Kind, ask: Ask| {
         out.push(Alarm {
@@ -897,7 +914,7 @@ pub fn collect_alarms(missing_sections: &[String], unchecked: &[String], answers
             push(Source::Readiness, Kind::Question, Ask { text: "The reader judged the doc not ready but named no question.".into(), ..Ask::default() });
         }
     }
-    for (src, c) in [(Source::Critic, critic), (Source::CrossCritic, cross), (Source::ZoomOut, zoom_out)] {
+    for (src, c) in [(Source::Critic, critic), (Source::CrossCritic, cross), (Source::ZoomOut, zoom_out), (Source::CodebaseDetails, codebase_details)] {
         for f in c.map(|c| c.findings.as_slice()).unwrap_or(&[]) {
             if crate::official::is_blocker(&f.severity) {
                 push(src, Kind::Blocking, Ask { text: f.issue.clone(), section: f.cites.clone(), quote: f.quote.clone(), search_terms: f.search_terms.clone() });
@@ -941,9 +958,12 @@ mod tests {
         let shared = brief(&doc, Path::new("/r"), false);
         assert!(prompts.iter().all(|p| p.starts_with(&shared)));
         let combined = combined_prompt(&doc, Path::new("/r"), false, &[]);
-        for key in ["\"comprehension\"", "\"critic\"", "\"zoom_out\"", "\"readiness\"", "\"invariants\""] {
+        for key in ["\"comprehension\"", "\"critic\"", "\"zoom_out\"", "\"readiness\"", "\"invariants\"", "\"codebase_details\""] {
             assert!(combined.contains(key));
         }
+        // the default round: the opt-in stages leave no trace in the combined prompt
+        let default = combined_prompt(&doc, Path::new("/r"), false, &[Stage::Invariants, Stage::CodebaseDetails]);
+        assert!(!default.contains("\"codebase_details\"") && !default.contains("Codebase Details Goldfish") && !default.contains("\"invariants\""));
     }
 
     /// Each stage prompt names its own task and no other stage's, so a reply
@@ -957,6 +977,7 @@ mod tests {
             (Stage::ZoomOut, "Zoom out and judge"),
             (Stage::Readiness, "engineer who must implement"),
             (Stage::Invariants, "precise predicate"),
+            (Stage::CodebaseDetails, "how the existing code works today"),
         ];
         for (st, _) in markers {
             let p = prompt(st, &doc, Path::new("/r"), true);
@@ -967,6 +988,29 @@ mod tests {
         assert!(prompt(Stage::ZoomOut, &doc, Path::new("/r"), true).contains("Skeptical Architect"));
         assert!(prompt(Stage::Readiness, &doc, Path::new("/r"), true).contains("Zero-Decision Rule"));
         assert!(!prompt(Stage::Invariants, &doc, Path::new("/r"), true).contains("Review persona"));
+        let cd = prompt(Stage::CodebaseDetails, &doc, Path::new("/r"), true);
+        assert!(cd.contains("Codebase Details Goldfish") && cd.contains("Zero-Decision Rule"));
+        assert!(!cd.contains("may search and read other files"), "it reads only the doc and its links, like every goldfish but zoom-out");
+    }
+
+    #[test]
+    fn codebase_details_contradictions_block_and_the_rest_do_not() {
+        let z = Critic { findings: vec![Finding { severity: "Major".into(), issue: "reuse util".into(), ..Finding::default() }] };
+        let cd = Critic { findings: vec![
+            Finding { severity: "Blocker".into(), issue: "doc says ids are never reused; cli.py reuses them".into(), cites: "jot/cli.py".into(), quote: "ids are never reused".into(), ..Finding::default() },
+            Finding { severity: "Major".into(), issue: "link jot/store.py".into(), ..Finding::default() },
+            Finding { severity: "Nit".into(), issue: "naming".into(), ..Finding::default() },
+        ] };
+        let base = collect_alarms(&[], &[], StageAnswers { zoom_out: Some(&z), ..Default::default() }, &[]);
+        let with = collect_alarms(&[], &[], StageAnswers { zoom_out: Some(&z), codebase_details: Some(&cd), ..Default::default() }, &[]);
+        assert!(base.is_empty());
+        let kinds: Vec<(usize, Source, Kind)> = with.iter().map(|x| (x.id, x.source, x.kind)).collect();
+        assert_eq!(kinds, vec![(1, Source::CodebaseDetails, Kind::Blocking)]);
+        assert_eq!((with[0].quote.as_str(), with[0].section.as_str()), ("ids are never reused", "jot/cli.py"));
+        // appended after every other stage's alarms, so their numbers do not move
+        let c = Critic { findings: vec![Finding { severity: "Blocker".into(), issue: "b".into(), ..Finding::default() }] };
+        let both = collect_alarms(&["Problem".into()], &[], StageAnswers { critic: Some(&c), codebase_details: Some(&cd), ..Default::default() }, &[]);
+        assert_eq!(both.iter().map(|x| x.source).collect::<Vec<_>>(), vec![Source::Egm, Source::Critic, Source::CodebaseDetails]);
     }
 
     #[test]

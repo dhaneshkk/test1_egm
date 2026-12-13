@@ -370,6 +370,7 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
         precheck_alarms: goldfish::precheck(&doc, p.config.step_limits, checklist, &p.config.diagram_check(fix_lane)).2.len(),
         votes: p.config.readiness_votes as u64,
         invariants: p.config.invariants_stage,
+        codebase_details: p.config.codebase_details_stage,
     };
     ceiling_check(p, slug, &estimate::goldfish_round(&settings), &doc, "this goldfish round")?;
     let act = p.begin(slug, feature.gate, crate::run::Kind::Goldfish)?;
@@ -382,13 +383,15 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
         None
     };
     let mode = if fix_lane { GoldfishMode::Combined } else { p.config.goldfish_mode };
-    let stages = goldfish::STAGES.len() - usize::from(!p.config.invariants_stage);
+    let off = p.config.off_stages();
+    let cd = if off.contains(&goldfish::Stage::CodebaseDetails) { "" } else { ", codebase-details" };
+    let stages = goldfish::STAGES.len() - off.len();
     let votes = if mode == GoldfishMode::Parallel && !fix_lane { p.config.readiness_votes.max(1) } else { 1 };
     let n = stages + votes - 1;
     let readers = 1 + usize::from(p.config.invariants_stage) + votes;   // comprehension, invariants if on, the readiness readers
     match mode {
         GoldfishMode::Parallel if zoom.is_some() => ui::goldfish(&format!(
-            "{n} fresh reviewers read only {} and its links: {readers} readers ({}), the critic ({}) and zoom-out ({}, so it can search the repository)…",
+            "{n} fresh reviewers read only {} and its links: {readers} readers ({}), the critic{cd} ({}) and zoom-out ({}, so it can search the repository)…",
             feature.doc,
             reader.name(),
             critic.name(),
@@ -398,7 +401,7 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
             ui::goldfish(&format!("{n} fresh reviewers ({}) read only {} and its links…", reader.name(), feature.doc))
         }
         GoldfishMode::Parallel => ui::goldfish(&format!(
-            "{n} fresh reviewers read only {} and its links: {readers} readers ({}), and the critic and zoom-out ({})…",
+            "{n} fresh reviewers read only {} and its links: {readers} readers ({}), and the critic{cd} and zoom-out ({})…",
             feature.doc, reader.name(), critic.name()
         )),
         GoldfishMode::Combined => ui::goldfish(&format!("1 fresh reviewer ({}) answers all {n} stages from {} and its links…", reader.name(), feature.doc)),
@@ -418,7 +421,7 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
         fail_fast,
         diagrams: p.config.diagram_check(fix_lane),
         votes: if fix_lane { 1 } else { p.config.readiness_votes.max(1) },
-        off: if p.config.invariants_stage { vec![] } else { vec![goldfish::Stage::Invariants] },
+        off,
     };
     if p.builtin_reviewer(RoleName::Goldfish) {
         ui::egm(&reviewers_line(p));
@@ -436,7 +439,7 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
         ui::block(&format!("problem: {}\nchange:  {}", clip(&c.problem), clip(&c.proposed_change)));
     }
     show_alarms(&review, verifier.as_deref());
-    for (who, critic) in [("", &review.critic), ("", &review.cross_critic), ("zoom-out ", &review.zoom_out)] {
+    for (who, critic) in [("", &review.critic), ("", &review.cross_critic), ("zoom-out ", &review.zoom_out), ("codebase-details ", &review.codebase_details)] {
         for f in critic.iter().flat_map(|c| &c.findings).filter(|f| !crate::official::is_blocker(&f.severity)) {
             ui::block(&format!("{who}[{}] {} ({})", f.severity, f.issue, f.cites));
         }
@@ -519,6 +522,7 @@ pub fn estimate(p: &Project, slug: &str, rounds: u32, fail_fast: bool, cross: bo
         precheck_alarms: pre,
         votes: p.config.readiness_votes as u64,
         invariants: p.config.invariants_stage,
+        codebase_details: p.config.codebase_details_stage,
     };
     let mut plan = estimate::goldfish_round(&settings);
     // later rounds: assume the precheck gaps were fixed by the redraft

@@ -1176,17 +1176,17 @@ Two rules cut false alarms without touching the gate above.
   egm-dsh's own alarms can never be dropped this way. -/
 namespace EgmAdvice
 
-inductive Src | egm | comprehension | readiness | critic | zoomOut | builder
+inductive Src | egm | comprehension | readiness | critic | zoomOut | codebaseDetails | builder
   deriving DecidableEq, Repr
 
 inductive Kind | question | blocking | note
   deriving DecidableEq, Repr
 
-/-- What `collect_alarms` gives each stage's items (critic and zoom-out items are
+/-- What `collect_alarms` gives each stage's items (critic, zoom-out and codebase-details items are
     blockers; everything else is a question, except comprehension's notes). -/
 def kindOf : Src → Kind
   | .comprehension => .note
-  | .critic | .zoomOut | .builder => .blocking
+  | .critic | .zoomOut | .codebaseDetails | .builder => .blocking
   | _ => .question
 
 structure A where
@@ -1392,7 +1392,7 @@ theorem objecting_never_unblocks (xs ys : List Bool) (h : blocks (xs ++ false ::
   simp only [blocks, objections, List.filter_append, List.length_append, List.length_cons, decide_eq_true_eq] at *
   simp at *; omega
 
-inductive Src | egm | readiness | critic | zoomOut | comprehension
+inductive Src | egm | readiness | critic | zoomOut | codebaseDetails | comprehension
   deriving DecidableEq, Repr
 
 structure A where

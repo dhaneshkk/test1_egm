@@ -12,6 +12,7 @@ use crate::goldfish::Stage;
 
 pub const UPSTREAM: &str = "google/elephant-goldfish-model@0ea9ff6";
 
+const CODEBASE_DETAILS: &str = include_str!("../../../vendor/egm-official/agents/codebase_details.md");
 const COMPREHENSION: &str = include_str!("../../../vendor/egm-official/agents/comprehension.md");
 const DESIGN_CRITIC: &str = include_str!("../../../vendor/egm-official/agents/design_critic.md");
 const READINESS: &str = include_str!("../../../vendor/egm-official/agents/implementation_readiness.md");
@@ -27,6 +28,8 @@ fn sources(stage: Stage) -> Option<(&'static str, Option<&'static str>)> {
         Stage::Comprehension => Some((COMPREHENSION, None)),
         Stage::Critic => Some((DESIGN_CRITIC, Some(FEATURE_SPEC_STANDARD))),
         Stage::ZoomOut => Some((ZOOM_OUT, Some(ZOOM_OUT_STANDARD))),
+        // upstream runs it in Stage 9 against the implementation-readiness standard
+        Stage::CodebaseDetails => Some((CODEBASE_DETAILS, Some(READINESS_STANDARD))),
         Stage::Readiness => Some((READINESS, Some(READINESS_STANDARD))),
         Stage::Invariants => None, // egm-dsh's own stage; upstream has no counterpart
     }
@@ -84,7 +87,7 @@ mod tests {
 
     #[test]
     fn personas_keep_review_mode_and_drop_brainstorm_and_output_format() {
-        for st in [Stage::Comprehension, Stage::Critic, Stage::ZoomOut, Stage::Readiness] {
+        for st in [Stage::Comprehension, Stage::Critic, Stage::ZoomOut, Stage::CodebaseDetails, Stage::Readiness] {
             let p = persona(st).unwrap();
             assert!(p.starts_with("You are **"), "{st:?}: {}", &p[..40.min(p.len())]);
             assert!(p.contains("Audit Vectors"), "{st:?}");
@@ -100,6 +103,9 @@ mod tests {
         assert!(persona_block(Stage::ZoomOut).unwrap().contains("# Zoom Out Standard"));
         assert!(persona_block(Stage::Critic).unwrap().contains("The Alternatives Rule"));
         assert!(persona_block(Stage::Readiness).unwrap().contains("The Zero-Decision Rule"));
+        let cd = persona_block(Stage::CodebaseDetails).unwrap();
+        assert!(cd.contains("Codebase Details Goldfish") && cd.contains("Contradicts the Code") && cd.contains("Proposed files are not findings"), "{cd}");
+        assert!(cd.contains("The Zero-Decision Rule") && !cd.contains("observability"), "REVIEW mode only, with its standard");
         assert!(!persona_block(Stage::Comprehension).unwrap().contains("Target Standard"));
         assert!(!persona_block(Stage::ZoomOut).unwrap().contains("resources/document_standards"));
     }

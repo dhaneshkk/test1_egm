@@ -36,6 +36,8 @@ pub enum Source {
     CrossCritic,
     /// Upstream EGM's zoom-out (Skeptical Architect) stage.
     ZoomOut,
+    /// Upstream EGM's Codebase Details stage (doc claims about existing code vs. the code).
+    CodebaseDetails,
     /// The builder: a decision it had to make because the doc did not (`executor.rs`).
     Builder,
 }
