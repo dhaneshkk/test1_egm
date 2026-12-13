@@ -703,7 +703,7 @@ Once you have enough verifier judgments, a trained model can predict which alarm
 
 ## Upstream personas and standards
 
-Four goldfish stages run as the reviewer personas from Google's Elephant-Goldfish Model plugin ([google/elephant-goldfish-model](https://github.com/google/elephant-goldfish-model), commit `3d0b348`), each judged against the matching upstream standard:
+Four goldfish stages run as the reviewer personas from Google's Elephant-Goldfish Model plugin ([google/elephant-goldfish-model](https://github.com/google/elephant-goldfish-model), commit `0ea9ff6`, 2026-12-11), each judged against the matching upstream standard:
 
 | Stage | Upstream persona (`agents/`) | Standard (`resources/document_standards/`) |
 |---|---|---|
@@ -721,6 +721,26 @@ What egm-dsh changes in use:
 - **Severity.** Upstream `Blocker` (and the older `blocking`) raises a blocking alarm. `Major` and `Nit` are shown but never block. `proofs/EgmPersonas.lean` proves both rules.
 - **Zoom-out.** Zoom-out runs on the critic's model and is the one stage allowed to search the repository, read-only, to check for components it could reuse. It blocks only when the objective cannot be determined or the design cannot work. Over-engineering and missed reuse are `Major`, because a cheap reviewer's YAGNI opinion is the kind of alarm most likely to be false. Its alarms go through grounding and the verifier like any other model alarm, and adding the stage can only make the gate stricter (`adding_a_stage_never_unblocks`).
 - **Document sections.** Docs gain `Goals and non-goals` and `Risks and mitigations`, which the upstream Feature Specification Standard requires. The elephant's drafting guidance includes the Alternatives Rule and the Zero-Decision Rule.
+
+### Upstream changes since `3d0b348`, and how egm-dsh takes them
+
+The pin moved from `3d0b348` (2026-10-23) to `0ea9ff6` (2026-12-11). Three vendored files changed upstream; the other four are byte-for-byte the same.
+
+| Upstream change | What egm-dsh does |
+|---|---|
+| **Naive Reader paraphrases first** (`comprehension.md`): write what the doc proposes and how the system works today; a section that cannot be paraphrased is a gap even when every term is defined. Flag only project-specific terms, never general engineering ones. | Already the shape of the comprehension JSON (`problem`, `current_mechanism`, `proposed_change`). The stage prompt now also says a section it cannot paraphrase is unclear, and that general engineering terms are not. Upstream makes an unparaphrasable section a 🔴 Blocker; egm-dsh keeps comprehension points as notes, as decided after the second head-to-head run, because they were its largest source of false alarms. Changing that changes the gate and needs approval. |
+| **Alternatives must give concrete reasons** (`feature-spec-standard.md`): concrete technical or scope trade-offs, and no rejection pinned on a maintainer without a link to their issue, discussion or PR. | Critic judges against the new text. The elephant's guidance for `Alternatives considered` asks for the same. |
+| **Exact file boundary** (`implementation-readiness-standard.md`): exact repository-relative paths, usable as a write allowlist; a glob only for generated output. | egm-dsh already enforces this: `egm-dsh build` lets the agent change only the files in the Implementation map. The elephant's guidance now says paths are exact, with no globs and no extra files for adjacent refactors or new dependencies. |
+| **Uncited Blockers and Majors are marked `unverified`** (`egm-review` consolidation). | egm-dsh's grounding already does this mechanically for every blocking alarm: its quote is checked against the doc and the files it links, and an alarm with no evidence is labelled as such. |
+| **Upstream template nests `### Verification Plan` under `## Detailed Implementation Plan`.** | An adopted doc's Implementation map now stops at that subsection, so commands such as `` `cargo test` `` in its bullets are never taken as files the build may change. |
+| **Skill folders renamed** (`skills/egm_review` → `skills/egm-review`), and skills now link `docs/` and `resources/execution_instructions.md`. | `bench/` installs `docs/` with the plugin and finds the skill under either name; CI's head-to-head self-test runs against `0ea9ff6`. The two real head-to-head runs reported below used `3d0b348`. |
+
+**Upstream additions egm-dsh does not adopt (yet):**
+
+- **New reviewer personas.** `codebase_details.md` checks the doc's claims against the code. `inventive_catalyst.md` is a TRIZ reviewer that looks for contradictions. `structural.md` and `style.md` review structure and prose. Each would be a new goldfish stage. A new stage can only make the gate stricter (`adding_a_stage_never_unblocks`), but it adds cost and false alarms, so each needs labelled docs showing it helps before it runs by default. `codebase_details` is the strongest candidate, since stale claims about existing code are what the comprehension stage most often cannot check.
+- **Model-run drift report** (`egm-drift-report`). `egm-dsh drift` stays model-free: it compares built files and the doc hash, which is cheaper and gives the same answer every time.
+- **EGM Lite, `/egm` workflow router, bootstrap and ChatGPT and other harness adapters.** These are workflow and packaging for other agents. egm-dsh's own CLI and `egm-team` already cover the flow on DeepSeek Harness.
+- **The review loop stops on convergence, not on zero findings.** `egm-dsh loop` already stops at READY, at a question only a person can answer, at its budgets, and on a stall (open findings stop falling for `--stall` rounds), which is proved in `EgmLoop`.
 
 ### Head-to-head with the official skills
 

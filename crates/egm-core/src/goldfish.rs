@@ -241,7 +241,7 @@ impl Review {
 const SCHEMAS: [(Stage, &str, &str); 5] = [
     (
         Stage::Comprehension,
-        "In your own words, state the problem the document solves, how the system works today in the area it changes, and the change it proposes. List every point you could not determine from what you read, including undefined terms and assumed prerequisites. For each, name the section where you expected the answer and 1-3 search terms you looked for there.",
+        "In your own words, state the problem the document solves, how the system works today in the area it changes, and the change it proposes. Paraphrase before you hunt for gaps: a section whose parts you cannot connect into a paraphrase is unclear even when every term in it is defined. List every point you could not determine from what you read, including undefined terms and assumed prerequisites; flag a term only when it is specific to this project and undefined, never a general engineering term. For each, name the section where you expected the answer and 1-3 search terms you looked for there.",
         r#"{"problem": "...", "current_mechanism": "...", "proposed_change": "...", "unclear": [{"point": "...", "section": "...", "search_terms": ["..."]}]}"#,
     ),
     (

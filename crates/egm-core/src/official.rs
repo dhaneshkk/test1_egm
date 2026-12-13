@@ -1,6 +1,6 @@
 //! Reviewer personas and document standards from Google's Elephant-Goldfish
 //! Model plugin (<https://github.com/google/elephant-goldfish-model>, commit
-//! 3d0b348, Apache-2.0). The files under `vendor/egm-official/` are unmodified
+//! 0ea9ff6, Apache-2.0). The files under `vendor/egm-official/` are unmodified
 //! copies; see `vendor/egm-official/NOTICE`. egm-dsh is not affiliated with
 //! Google and the upstream project is "not an officially supported Google product".
 //!
@@ -10,7 +10,7 @@
 
 use crate::goldfish::Stage;
 
-pub const UPSTREAM: &str = "google/elephant-goldfish-model@3d0b348";
+pub const UPSTREAM: &str = "google/elephant-goldfish-model@0ea9ff6";
 
 const COMPREHENSION: &str = include_str!("../../../vendor/egm-official/agents/comprehension.md");
 const DESIGN_CRITIC: &str = include_str!("../../../vendor/egm-official/agents/design_critic.md");
