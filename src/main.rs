@@ -391,7 +391,7 @@ enum Cmd {
         #[arg(long)]
         risk_path: Vec<String>,
     },
-    /// How a goldfish round is run: readiness readers that vote, and the invariants stage.
+    /// How a goldfish round is run: readiness readers that vote, and the opt-in invariants and codebase-details stages.
     SetReview {
         /// Independent readiness readers; readiness blocks when a strict majority object (default 3, 1 = a single reader).
         #[arg(long)]
@@ -401,6 +401,11 @@ enum Cmd {
         invariants: bool,
         #[arg(long)]
         no_invariants: bool,
+        /// Run upstream EGM's codebase-details stage: the doc's claims about existing code are checked against the files it links, and a contradiction blocks (off by default).
+        #[arg(long, conflicts_with = "no_codebase_details")]
+        codebase_details: bool,
+        #[arg(long)]
+        no_codebase_details: bool,
     },
     /// Word limit per section asked of the elephant when it drafts or redrafts.
     SetDraftWords {
@@ -780,7 +785,7 @@ fn run_cmd(mut p: Project, cmd: Cmd) -> anyhow::Result<()> {
                         if g.risk_paths.is_empty() { "none".to_string() } else { g.risk_paths.join(", ") }));
                     Ok(())
                 }
-                Cmd::SetReview { votes, invariants, no_invariants } => {
+                Cmd::SetReview { votes, invariants, no_invariants, codebase_details, no_codebase_details } => {
                     if let Some(v) = votes {
                         anyhow::ensure!(v >= 1, "--votes needs at least 1 reader");
                         p.config.readiness_votes = v;
@@ -791,12 +796,19 @@ fn run_cmd(mut p: Project, cmd: Cmd) -> anyhow::Result<()> {
                     if no_invariants {
                         p.config.invariants_stage = false;
                     }
+                    if codebase_details {
+                        p.config.codebase_details_stage = true;
+                    }
+                    if no_codebase_details {
+                        p.config.codebase_details_stage = false;
+                    }
                     save_config(&p)?;
                     let v = p.config.readiness_votes;
                     ui::egm(&format!(
-                        "readiness: {}; invariants stage {}",
+                        "readiness: {}; invariants stage {}; codebase-details stage {}",
                         if v == 1 { "one reader".to_string() } else { format!("{v} readers vote, a strict majority blocks") },
-                        if p.config.invariants_stage { "on" } else { "off (display only)" }
+                        if p.config.invariants_stage { "on" } else { "off (display only)" },
+                        if p.config.codebase_details_stage { "on (a contradiction with the linked code blocks)" } else { "off" }
                     ));
                     Ok(())
                 }

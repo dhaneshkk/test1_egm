@@ -5,8 +5,11 @@
 
   1. Severity: only an upstream `Blocker` (or egm-dsh's older `blocking`)
      becomes a blocking alarm; `Major` and `Nit` are shown but never block.
-  2. Monotonicity: adding a review stage (zoom-out) appends alarms. It can turn
-     a passing review into a failing one, never the reverse.
+  2. Monotonicity: adding a review stage (zoom-out, codebase-details) appends
+     alarms. It can turn a passing review into a failing one, never the reverse.
+  3. Opt-in: a stage that is off (invariants, codebase-details by default) adds
+     no alarm, so the default round decides exactly as it did before the stage
+     existed; turned on, it can only add reasons to block.
 -/
 
 inductive Severity where
@@ -61,6 +64,21 @@ theorem adding_a_stage_never_unblocks (base extra : List Alarm) (h : clean (base
   cases hb : List.filter Alarm.counts base with
   | nil => rfl
   | cons x xs => rw [hb] at h; simp at h
+
+/-! ## Opt-in stages (`Config::off_stages`) -/
+
+/-- The alarms of a round with an opt-in stage, on or off: `collect_alarms` appends its
+    items after every other stage's, and a stage that does not run adds none. -/
+def withStage (on : Bool) (base extra : List Alarm) : List Alarm := if on then base ++ extra else base
+
+/-- Off (the default): the verdict is the one without the stage, whatever it would have said. -/
+theorem off_stage_changes_nothing (base extra : List Alarm) :
+    clean (withStage false base extra) = clean base := rfl
+
+/-- On: it can turn a pass into a fail, never a fail into a pass. -/
+theorem on_stage_never_unblocks (base extra : List Alarm) (h : clean (withStage true base extra) = true) :
+    clean base = true :=
+  adding_a_stage_never_unblocks base extra h
 
 /-- Conversely, any surviving zoom-out alarm blocks, whatever the other stages said. -/
 theorem surviving_stage_alarm_blocks (base extra : List Alarm) (a : Alarm)

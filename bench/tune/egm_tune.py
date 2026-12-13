@@ -41,7 +41,7 @@ from harness2.substrate.base import Install, RunRequest
 HERE = Path(__file__).resolve().parent
 CRATE = HERE.parent.parent
 CORPUS = CRATE / "bench" / "corpus"
-STAGES = ("comprehension", "critic", "zoom-out", "readiness")
+STAGES = ("comprehension", "critic", "zoom-out", "codebase-details", "readiness")   # same as tuning::allowed
 GUIDANCE = ("systemprompt.md", "guardrails.md", "LongTermMEMORY.md", "tool_descriptions/tool_guidance.md")
 STUBS = ("scripts/README.md", "sub_agents/README.md", "skills/README.md")
 MAX_FILE_CHARS = 8_000   # same cap as src/tuning.rs
@@ -61,7 +61,7 @@ DSH_SURFACE = tree.SurfaceSpec(
     hooks_file=None,
     stubs=(
         ("sub_agents/README.md", "<!-- c5: one persona per goldfish stage: sub_agents/<stage>/AGENT.md with a "
-                                 "`description:` line, stage one of comprehension, critic, zoom-out, readiness. -->\n"),
+                                 "`description:` line, stage one of comprehension, critic, zoom-out, codebase-details, readiness. -->\n"),
     ),
 )
 
@@ -75,12 +75,12 @@ _DSH_SURFACE_MD = """\
 # THE SETUP YOU ARE EDITING
 
 These files shape memoryless reviewers who read one software design document and say whether an
-engineer could implement it correctly in one pass. Each review runs five stages: comprehension,
-critic, zoom-out, readiness, invariants.
+engineer could implement it correctly in one pass. Each review runs the stages comprehension,
+critic, zoom-out and readiness, plus invariants and codebase-details when the project turns them on.
 
   guardrails.md, systemprompt.md, LongTermMEMORY.md, tool_descriptions/tool_guidance.md
       appended to every stage as "Reviewer guidance": checks every reviewer applies
-  sub_agents/<stage>/AGENT.md  (stage: comprehension | critic | zoom-out | readiness)
+  sub_agents/<stage>/AGENT.md  (stage: comprehension | critic | zoom-out | codebase-details | readiness)
       replaces that stage's persona; start it with a `description:` line
 
 Nothing else is read. The reviewers' answer format and the rules that turn answers into a
@@ -259,7 +259,7 @@ class GoldfishTuneAdapter:
         open_alarms = [a["text"] for a in review.get("alarms", []) if a.get("status") != "dropped"]
         (run_dir / "answer.txt").write_text(f"VERDICT: {verdict}\n" + "".join(f"- {a}\n" for a in open_alarms))
         lines = [f"[ACTION] egm-dsh goldfish {task_id}"]
-        for stage in ("comprehension", "critic", "zoom_out", "readiness", "invariants"):
+        for stage in ("comprehension", "critic", "zoom_out", "readiness", "invariants", "codebase_details"):
             lines.append(f"[OBSERVATION] {stage}: {json.dumps(review.get(stage))[:1500]}")
         lines.append(f"[FINAL] verdict {verdict}; open alarms: {len(open_alarms)}")
         (run_dir / "trajectory.md").write_text("\n".join(lines) + "\n")
@@ -329,7 +329,7 @@ EDIT_CONTRACT = """
 You can change ONLY these files of the reviewer setup (paths relative to the setup):
   guardrails.md, systemprompt.md, LongTermMEMORY.md, tool_descriptions/tool_guidance.md
       -> "Reviewer guidance" given to every goldfish reviewer stage
-  sub_agents/<stage>/AGENT.md, stage in comprehension | critic | zoom-out | readiness
+  sub_agents/<stage>/AGENT.md, stage in comprehension | critic | zoom-out | codebase-details | readiness
       -> replaces that stage's persona; start it with a `description:` line
 Each file at most 8000 characters. The reviewers' answer format, and every rule that turns their
 answers into a verdict, are fixed elsewhere and cannot be changed from here.
