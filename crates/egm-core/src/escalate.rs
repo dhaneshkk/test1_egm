@@ -145,7 +145,8 @@ pub fn prompt(alarms: &[&Alarm]) -> String {
         .iter()
         .map(|a| {
             let at = if a.section.is_empty() { String::new() } else { format!(" (section: {})", a.section) };
-            format!("#{} {}{at}", a.id, a.text)
+            let why = if a.detail.trim().is_empty() { String::new() } else { format!("\n   The reviewer's reasoning: {}", a.detail.trim()) };
+            format!("#{} {}{at}{why}", a.id, a.text)
         })
         .collect();
     format!(
@@ -421,6 +422,7 @@ mod tests {
             skip_verify: false,
             caught_by: None,
             vote: None,
+            detail: String::new(),
         }
     }
 

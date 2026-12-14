@@ -81,6 +81,8 @@ jobs:
           python3 tests/e2e/run_fix_e2e.py $E $D
           python3 tests/e2e/run_diagram_e2e.py $E $D
           python3 tests/e2e/run_falsealarm_e2e.py $E $D
+          python3 tests/e2e/run_codebase_details_e2e.py $E $D   # opt-in upstream codebase-details stage
+          python3 tests/e2e/run_step_e2e.py $E $D   # goldfish --step and the reviewers' detail field
           python3 tests/e2e/run_reviewers_e2e.py $E $D
           python3 tests/e2e/run_vote_e2e.py $E $D
           pip install --break-system-packages -q coverage || true   # coverage of changed lines (optional)
@@ -98,7 +100,7 @@ jobs:
       - name: Head-to-head spending controls (self-test; pinned upstream EGM)
         run: |
           git clone -q https://github.com/google/elephant-goldfish-model /tmp/egm-upstream
-          git -C /tmp/egm-upstream checkout -q 3d0b34821ce88ad328b0c9bf0e06d7eb5f1cd669
+          git -C /tmp/egm-upstream checkout -q 0ea9ff6db731676878ede3385cf99a2e4fdf0c16
           python3 tests/e2e/run_compare_flags_e2e.py $PWD/target/release/egm-dsh /tmp/egm-upstream $(command -v dsh)
       - uses: actions/setup-python@v5
         with:

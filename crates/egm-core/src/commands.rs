@@ -353,6 +353,65 @@ pub fn draft(p: &Project, slug: &str, only: &[String], per_section: bool, max_wo
 
 /// `egm-dsh goldfish <slug>`: memoryless reviewers judge the doc. Returns the verdict.
 pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: bool) -> anyhow::Result<Verdict> {
+    Ok(goldfish_with(p, slug, cross, verify, fail_fast, None)?.unwrap_or(Verdict::Incomplete))
+}
+
+/// `goldfish --step`: one stage per call, for a person to read and fix the doc between
+/// stages. `None` until every stage was shown; then the verdict, decided exactly as a
+/// full round decides it (`EgmStep`). `restart` drops a stepped review in progress.
+pub fn goldfish_step(p: &Project, slug: &str, verify: bool, restart: bool) -> anyhow::Result<Option<Verdict>> {
+    goldfish_with(p, slug, false, verify, false, Some(restart))
+}
+
+fn step_path(p: &Project, slug: &str) -> std::path::PathBuf {
+    Project::egm_dir(&p.root).join("steps").join(format!("{slug}.json"))
+}
+
+/// The sessions one `goldfish --step` will start.
+fn step_sessions(plan: &goldfish::StepPlan, votes: usize, verify: bool) -> estimate::Plan {
+    let mut m = std::collections::BTreeMap::new();
+    let mut add = |s: goldfish::Stage| {
+        let (role, n) = match s {
+            goldfish::Stage::Critic | goldfish::Stage::ZoomOut | goldfish::Stage::CodebaseDetails => ("goldfish-critic", 1),
+            goldfish::Stage::Readiness => ("goldfish", votes.max(1) as u64),
+            _ => ("goldfish", 1),
+        };
+        *m.entry(role).or_insert(0) += n;
+    };
+    match plan {
+        goldfish::StepPlan::Precheck => {}
+        goldfish::StepPlan::Run(s) | goldfish::StepPlan::Rerun(s) => add(*s),
+        goldfish::StepPlan::Finish(stale) => {
+            stale.iter().for_each(|s| add(*s));
+            if verify {
+                m.insert("goldfish-verifier", 1);
+            }
+        }
+    }
+    estimate::Plan { sessions: m, note: None }
+}
+
+/// What a review's stages answered, as the goldfish command prints it.
+fn print_answers(p: &Project, review: &goldfish::Review, verifier: Option<&dyn Agent>) {
+    if let Some(c) = &review.comprehension {
+        ui::goldfish("here is what I understood:");
+        ui::block(&format!("problem: {}\nchange:  {}", clip(&c.problem), clip(&c.proposed_change)));
+    }
+    show_alarms(review, verifier);
+    for (who, critic) in [("", &review.critic), ("", &review.cross_critic), ("zoom-out ", &review.zoom_out), ("codebase-details ", &review.codebase_details)] {
+        for f in critic.iter().flat_map(|c| &c.findings).filter(|f| !crate::official::is_blocker(&f.severity)) {
+            ui::block(&format!("{who}[{}] {} ({}){}", f.severity, f.issue, f.cites, detail_lines(&f.detail)));
+        }
+    }
+    if let Some(inv) = &review.invariants {
+        for i in &inv.criteria {
+            let exists = i.check.starts_with("manual") || p.root.join(&i.check).exists();
+            ui::block(&format!("invariant: {} → {}{}", i.predicate, i.check, if exists { "" } else { " (to be written)" }));
+        }
+    }
+}
+
+fn goldfish_with(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: bool, step: Option<bool>) -> anyhow::Result<Option<Verdict>> {
     let mut feature = p.load_feature(slug)?;
     let doc = p.sync(&mut feature)?;
     if matches!(feature.gate.phase, Phase::Built | Phase::Hardened) {
@@ -362,6 +421,19 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
     let fix_lane = feature.is_fix();
     let (verify, fail_fast) = if fix_lane { (false, true) } else { (verify, fail_fast) };
     let checklist: &[crate::verify::Item] = if fix_lane { &[] } else { &p.config.verification };
+    if step.is_some() && (fix_lane || p.config.goldfish_mode == GoldfishMode::Combined) {
+        bail!("`--step` runs one reviewer at a time, but `{slug}` is reviewed in one combined session ({}); use `egm-dsh goldfish {slug}`, or switch to the balanced or quality preset", if fix_lane { "the fix lane" } else { "goldfish_mode combined" });
+    }
+    if step == Some(true) {
+        let _ = std::fs::remove_file(step_path(p, slug));
+    }
+    let mut step_state: Option<goldfish::StepState> = match step {
+        None => None,
+        Some(_) => Some(match std::fs::read_to_string(step_path(p, slug)) {
+            Ok(s) => serde_json::from_str(&s).context("reading the stepped review in progress (`--step --restart` starts over)")?,
+            Err(_) => goldfish::StepState::default(),
+        }),
+    };
     let settings = estimate::Settings {
         parallel: !fix_lane && p.config.goldfish_mode == GoldfishMode::Parallel,
         verify: verify && p.config.verify_alarms,
@@ -370,8 +442,16 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
         precheck_alarms: goldfish::precheck(&doc, p.config.step_limits, checklist, &p.config.diagram_check(fix_lane)).2.len(),
         votes: p.config.readiness_votes as u64,
         invariants: p.config.invariants_stage,
+        codebase_details: p.config.codebase_details_stage,
     };
-    ceiling_check(p, slug, &estimate::goldfish_round(&settings), &doc, "this goldfish round")?;
+    match &step_state {
+        None => ceiling_check(p, slug, &estimate::goldfish_round(&settings), &doc, "this goldfish round")?,
+        Some(st) => {
+            let order: Vec<goldfish::Stage> = goldfish::STEP_ORDER.iter().copied().filter(|s| !p.config.off_stages().contains(s)).collect();
+            let plan = goldfish::step_plan(&order, st, &goldfish::revision(&doc, &p.root), settings.precheck_alarms > 0);
+            ceiling_check(p, slug, &step_sessions(&plan, p.config.readiness_votes, settings.verify), &doc, "this goldfish step")?;
+        }
+    }
     let act = p.begin(slug, feature.gate, crate::run::Kind::Goldfish)?;
     let reader = p.agent_for(RoleName::Goldfish);
     let critic = p.agent_for(RoleName::GoldfishCritic);
@@ -382,13 +462,16 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
         None
     };
     let mode = if fix_lane { GoldfishMode::Combined } else { p.config.goldfish_mode };
-    let stages = goldfish::STAGES.len() - usize::from(!p.config.invariants_stage);
+    let off = p.config.off_stages();
+    let cd = if off.contains(&goldfish::Stage::CodebaseDetails) { "" } else { ", codebase-details" };
+    let stages = goldfish::STAGES.len() - off.len();
     let votes = if mode == GoldfishMode::Parallel && !fix_lane { p.config.readiness_votes.max(1) } else { 1 };
     let n = stages + votes - 1;
     let readers = 1 + usize::from(p.config.invariants_stage) + votes;   // comprehension, invariants if on, the readiness readers
     match mode {
+        _ if step_state.is_some() => {}
         GoldfishMode::Parallel if zoom.is_some() => ui::goldfish(&format!(
-            "{n} fresh reviewers read only {} and its links: {readers} readers ({}), the critic ({}) and zoom-out ({}, so it can search the repository)…",
+            "{n} fresh reviewers read only {} and its links: {readers} readers ({}), the critic{cd} ({}) and zoom-out ({}, so it can search the repository)…",
             feature.doc,
             reader.name(),
             critic.name(),
@@ -398,7 +481,7 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
             ui::goldfish(&format!("{n} fresh reviewers ({}) read only {} and its links…", reader.name(), feature.doc))
         }
         GoldfishMode::Parallel => ui::goldfish(&format!(
-            "{n} fresh reviewers read only {} and its links: {readers} readers ({}), and the critic and zoom-out ({})…",
+            "{n} fresh reviewers read only {} and its links: {readers} readers ({}), and the critic{cd} and zoom-out ({})…",
             feature.doc, reader.name(), critic.name()
         )),
         GoldfishMode::Combined => ui::goldfish(&format!("1 fresh reviewer ({}) answers all {n} stages from {} and its links…", reader.name(), feature.doc)),
@@ -418,7 +501,7 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
         fail_fast,
         diagrams: p.config.diagram_check(fix_lane),
         votes: if fix_lane { 1 } else { p.config.readiness_votes.max(1) },
-        off: if p.config.invariants_stage { vec![] } else { vec![goldfish::Stage::Invariants] },
+        off,
     };
     if p.builtin_reviewer(RoleName::Goldfish) {
         ui::egm(&reviewers_line(p));
@@ -426,27 +509,82 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
     if fail_fast {
         ui::egm("fail-fast: egm-dsh's own checks first, then readiness alone; the other stages run only if both pass");
     }
-    let review = goldfish::review(&who, &doc, &p.root);
-    for call in &review.calls {
-        p.record_usage(slug, &call.role, &call.agent, &call.model, &call.usage)?;
-    }
-
-    if let Some(c) = &review.comprehension {
-        ui::goldfish("here is what I understood:");
-        ui::block(&format!("problem: {}\nchange:  {}", clip(&c.problem), clip(&c.proposed_change)));
-    }
-    show_alarms(&review, verifier.as_deref());
-    for (who, critic) in [("", &review.critic), ("", &review.cross_critic), ("zoom-out ", &review.zoom_out)] {
-        for f in critic.iter().flat_map(|c| &c.findings).filter(|f| !crate::official::is_blocker(&f.severity)) {
-            ui::block(&format!("{who}[{}] {} ({})", f.severity, f.issue, f.cites));
+    let review = match step_state.as_mut() {
+        None => {
+            let review = goldfish::review(&who, &doc, &p.root);
+            for call in &review.calls {
+                p.record_usage(slug, &call.role, &call.agent, &call.model, &call.usage)?;
+            }
+            review
         }
-    }
-    if let Some(inv) = &review.invariants {
-        for i in &inv.criteria {
-            let exists = i.check.starts_with("manual") || p.root.join(&i.check).exists();
-            ui::block(&format!("invariant: {} → {}{}", i.predicate, i.check, if exists { "" } else { " (to be written)" }));
+        Some(st) => {
+            let before = st.calls.len();
+            let order: Vec<goldfish::Stage> = goldfish::STEP_ORDER.iter().copied().filter(|s| !who.off.contains(s)).collect();
+            let outcome = goldfish::review_step(&who, &doc, &p.root, st);
+            // Each step's sessions count when they run; the final review lists them all.
+            let new: Vec<goldfish::Call> = match &outcome {
+                goldfish::StepOutcome::Done(r) => r.calls[before.min(r.calls.len())..].to_vec(),
+                _ => st.calls[before..].to_vec(),
+            };
+            for call in &new {
+                p.record_usage(slug, &call.role, &call.agent, &call.model, &call.usage)?;
+            }
+            let pos = |s: goldfish::Stage| order.iter().position(|x| *x == s).map(|i| i + 1).unwrap_or(0);
+            match &outcome {
+                goldfish::StepOutcome::Precheck(alarms) => {
+                    ui::egm(&format!("step 0 of {}: egm-dsh's own checks found {} gap(s); no model was called", order.len(), alarms.len()));
+                    ui::block(&alarms.iter().map(|a| format!("? {}", a.text)).collect::<Vec<_>>().join("\n"));
+                    ui::egm(&format!("they block whatever the reviewers say. Fix them and run `egm-dsh goldfish {slug} --step` again, or run it now to start the reviewers anyway"));
+                }
+                goldfish::StepOutcome::Shown { stage, rerun, preview, next } => {
+                    let (stage, rerun, next) = (*stage, *rerun, *next);
+                    let name = format!("{stage:?}").to_lowercase().replace("zoomout", "zoom-out").replace("codebasedetails", "codebase-details");
+                    if rerun {
+                        ui::goldfish(&format!("step {} of {}: {name}, again — the doc or a linked file changed since you saw it", pos(stage), order.len()));
+                    } else {
+                        ui::goldfish(&format!("step {} of {}: {name} (a fresh reviewer read only {} and its links)", pos(stage), order.len(), feature.doc));
+                    }
+                    if !preview.failed.is_empty() {
+                        ui::warn("this reviewer gave no usable answer; it runs again before the verdict");
+                    } else if preview.alarms.is_empty() && preview.comprehension.is_none() && preview.invariants.is_none()
+                        && [&preview.critic, &preview.zoom_out, &preview.codebase_details].iter().all(|c| c.as_ref().is_none_or(|c| c.findings.is_empty()))
+                    {
+                        ui::goldfish("nothing to report");
+                    }
+                    print_answers(p, preview, None);
+                    ui::egm("a preview: quotes are checked, the verifier and the verdict come once every stage has been shown");
+                    match next {
+                        Some(n) => ui::egm(&format!(
+                            "next: `egm-dsh goldfish {slug} --step` runs {} ({} of {}). Edit the doc first if you like: this stage then runs again on the new doc",
+                            format!("{n:?}").to_lowercase().replace("zoomout", "zoom-out").replace("codebasedetails", "codebase-details"),
+                            pos(n),
+                            order.len()
+                        )),
+                        None => ui::egm(&format!(
+                            "every stage has been shown. `egm-dsh goldfish {slug} --step` once more runs again any stage whose answer is for an older doc, verifies the alarms and gives the verdict"
+                        )),
+                    }
+                }
+                goldfish::StepOutcome::Done(_) => {}
+            }
+            match outcome {
+                goldfish::StepOutcome::Done(r) => {
+                    let _ = std::fs::remove_file(step_path(p, slug));
+                    ui::goldfish(&format!("all {} stages read the current doc; the verdict:", order.len()));
+                    *r
+                }
+                _ => {
+                    let path = step_path(p, slug);
+                    std::fs::create_dir_all(path.parent().expect("steps dir"))?;
+                    std::fs::write(&path, serde_json::to_string_pretty(st)?)?;
+                    feature.gate = act.finish(None)?;
+                    p.save_feature(&feature)?;
+                    return Ok(None);
+                }
+            }
         }
-    }
+    };
+    print_answers(p, &review, verifier.as_deref());
 
     feature.goldfish_runs += 1;
     let path = p.save_review(slug, feature.goldfish_runs, &review)?;
@@ -462,7 +600,7 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
         "triage_explored": review.alarms.iter().filter(|a| a.triage.as_ref().is_some_and(|t| t.explored)).count(),
         "reviewers": review.reviewers, "reader_model": reader.model(), "critic_model": critic.model(),
         "mode": mode, "tokens": review.tokens, "calls": review.calls.len(),
-        "stopped_at": review.stopped_at, "skipped": review.skipped, "ts": now_secs(),
+        "stopped_at": review.stopped_at, "skipped": review.skipped, "stepped": review.stepped, "ts": now_secs(),
     }))?;
     if review.verdict != Verdict::Incomplete && feature.first_verdict.is_none() {
         feature.first_verdict = Some(review.verdict.to_string());
@@ -480,7 +618,7 @@ pub fn goldfish(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: b
         Verdict::NotReady => ui::warn(&format!("verdict: NOT READY — `egm-dsh escalate {slug}` turns the questions into decisions (or answer them with `egm-dsh elephant {slug} --say` and redraft); then run the goldfish again (report: {})", rel(p, &path))),
         Verdict::Incomplete => ui::warn(&format!("verdict: INCOMPLETE — a reviewer failed ({:?}); rerun (report: {})", review.failed, rel(p, &path))),
     }
-    Ok(review.verdict)
+    Ok(Some(review.verdict))
 }
 
 fn usage_text(p: &Project) -> String {
@@ -519,6 +657,7 @@ pub fn estimate(p: &Project, slug: &str, rounds: u32, fail_fast: bool, cross: bo
         precheck_alarms: pre,
         votes: p.config.readiness_votes as u64,
         invariants: p.config.invariants_stage,
+        codebase_details: p.config.codebase_details_stage,
     };
     let mut plan = estimate::goldfish_round(&settings);
     // later rounds: assume the precheck gaps were fixed by the redraft
@@ -579,6 +718,28 @@ pub fn estimate(p: &Project, slug: &str, rounds: u32, fail_fast: bool, cross: bo
 }
 
 /// Print every alarm with what happened to it, so a dropped alarm is never silent.
+/// A reviewer's `detail`, indented under its item (empty when it gave none).
+fn detail_lines(detail: &str) -> String {
+    let d = detail.trim();
+    if d.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut line = String::from("    ↳");
+    for w in d.split_whitespace() {
+        if line.chars().count() + 1 + w.chars().count() > 96 && line.len() > 6 {
+            out.push('\n');
+            out.push_str(&line);
+            line = String::from("     ");
+        }
+        line.push(' ');
+        line.push_str(w);
+    }
+    out.push('\n');
+    out.push_str(&line);
+    out
+}
+
 fn show_alarms(review: &goldfish::Review, verifier: Option<&dyn Agent>) {
     use crate::alarm::Status;
     let open: Vec<&crate::alarm::Alarm> = review.alarms.iter().filter(|a| a.status == Status::Open && a.counts()).collect();
@@ -587,7 +748,7 @@ fn show_alarms(review: &goldfish::Review, verifier: Option<&dyn Agent>) {
     let dropped: Vec<&crate::alarm::Alarm> = review.alarms.iter().filter(|a| a.status == Status::Dropped).collect();
     let line = |a: &crate::alarm::Alarm| {
         let mark = if a.kind == crate::alarm::Kind::Blocking { "[blocking]" } else { "?" };
-        format!("{mark} {}", a.text)
+        format!("{mark} {}{}", a.text, detail_lines(&a.detail))
     };
     if !open.is_empty() || !confirmed.is_empty() {
         ui::goldfish("I could not proceed without answers to:");
@@ -595,7 +756,7 @@ fn show_alarms(review: &goldfish::Review, verifier: Option<&dyn Agent>) {
     }
     if !notes.is_empty() {
         ui::egm(&format!("{} comprehension note(s), for the elephant; they do not block:", notes.len()));
-        ui::block(&notes.iter().map(|a| format!("· {}", a.text)).collect::<Vec<_>>().join("\n"));
+        ui::block(&notes.iter().map(|a| format!("· {}{}", a.text, detail_lines(&a.detail))).collect::<Vec<_>>().join("\n"));
     }
     if !dropped.is_empty() {
         ui::egm(&format!("{} false alarm(s) dropped:", dropped.len()));

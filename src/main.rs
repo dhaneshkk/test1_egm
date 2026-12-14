@@ -391,7 +391,7 @@ enum Cmd {
         #[arg(long)]
         risk_path: Vec<String>,
     },
-    /// How a goldfish round is run: readiness readers that vote, and the invariants stage.
+    /// How a goldfish round is run: readiness readers that vote, and the opt-in invariants and codebase-details stages.
     SetReview {
         /// Independent readiness readers; readiness blocks when a strict majority object (default 3, 1 = a single reader).
         #[arg(long)]
@@ -401,6 +401,11 @@ enum Cmd {
         invariants: bool,
         #[arg(long)]
         no_invariants: bool,
+        /// Run upstream EGM's codebase-details stage: the doc's claims about existing code are checked against the files it links, and a contradiction blocks (off by default).
+        #[arg(long, conflicts_with = "no_codebase_details")]
+        codebase_details: bool,
+        #[arg(long)]
+        no_codebase_details: bool,
     },
     /// Word limit per section asked of the elephant when it drafts or redrafts.
     SetDraftWords {
@@ -428,8 +433,17 @@ enum Cmd {
         no_verify: bool,
         /// Stop at the first NOT READY cheap evidence proves: egm-dsh's own checks
         /// (no model call), then readiness alone. READY still needs every stage.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "step")]
         fail_fast: bool,
+        /// One reviewer per call, big picture first (zoom-out, comprehension, critic,
+        /// readiness), so you can fix the doc between stages. Edit the doc and the stage
+        /// you last saw runs again; once every stage has been shown, one more call gives the
+        /// verdict from answers that all read the current doc.
+        #[arg(long, conflicts_with = "cross_family")]
+        step: bool,
+        /// With --step: drop the stepped review in progress and start again.
+        #[arg(long, requires = "step")]
+        restart: bool,
     },
     /// Implement a goldfish-approved doc, then run the acceptance checks.
     /// Build a goldfish-approved doc, phase by phase. Refused until every
@@ -780,7 +794,7 @@ fn run_cmd(mut p: Project, cmd: Cmd) -> anyhow::Result<()> {
                         if g.risk_paths.is_empty() { "none".to_string() } else { g.risk_paths.join(", ") }));
                     Ok(())
                 }
-                Cmd::SetReview { votes, invariants, no_invariants } => {
+                Cmd::SetReview { votes, invariants, no_invariants, codebase_details, no_codebase_details } => {
                     if let Some(v) = votes {
                         anyhow::ensure!(v >= 1, "--votes needs at least 1 reader");
                         p.config.readiness_votes = v;
@@ -791,12 +805,19 @@ fn run_cmd(mut p: Project, cmd: Cmd) -> anyhow::Result<()> {
                     if no_invariants {
                         p.config.invariants_stage = false;
                     }
+                    if codebase_details {
+                        p.config.codebase_details_stage = true;
+                    }
+                    if no_codebase_details {
+                        p.config.codebase_details_stage = false;
+                    }
                     save_config(&p)?;
                     let v = p.config.readiness_votes;
                     ui::egm(&format!(
-                        "readiness: {}; invariants stage {}",
+                        "readiness: {}; invariants stage {}; codebase-details stage {}",
                         if v == 1 { "one reader".to_string() } else { format!("{v} readers vote, a strict majority blocks") },
-                        if p.config.invariants_stage { "on" } else { "off (display only)" }
+                        if p.config.invariants_stage { "on" } else { "off (display only)" },
+                        if p.config.codebase_details_stage { "on (a contradiction with the linked code blocks)" } else { "off" }
                     ));
                     Ok(())
                 }
@@ -909,11 +930,15 @@ fn run_cmd(mut p: Project, cmd: Cmd) -> anyhow::Result<()> {
                 Cmd::Estimate { feature, rounds, fail_fast, cross_family, no_verify } => commands::estimate(&p, &feature, rounds.max(1), fail_fast, cross_family, !no_verify),
                 Cmd::Decide { feature, id, option, other } => commands::decide(&p, &feature, id, option.as_deref(), other.as_deref()),
                 Cmd::Redraft { feature } => commands::redraft(&p, &feature),
-                Cmd::Goldfish { feature, cross_family, mode, no_verify, fail_fast } => {
+                Cmd::Goldfish { feature, cross_family, mode, no_verify, fail_fast, step, restart } => {
                     if let Some(m) = mode {
                         p.config.goldfish_mode = m;
                     }
-                    commands::goldfish(&p, &feature, cross_family, !no_verify, fail_fast).map(|_| ())
+                    if step {
+                        commands::goldfish_step(&p, &feature, !no_verify, restart).map(|_| ())
+                    } else {
+                        commands::goldfish(&p, &feature, cross_family, !no_verify, fail_fast).map(|_| ())
+                    }
                 }
                 Cmd::Build { feature, phase } => commands::build(&p, &feature, phase),
                 Cmd::Review { feature } => commands::review(&p, &feature).map(|_| ()),
