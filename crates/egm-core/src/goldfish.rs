@@ -49,6 +49,9 @@ pub struct Finding {
     /// Exact words from the doc the finding is about (grounding evidence).
     pub quote: String,
     pub search_terms: Vec<String>,
+    /// Optional longer explanation, for people and the elephant only (see `Alarm::detail`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -161,6 +164,9 @@ pub struct Review {
     /// Where a fail-fast review stopped: `precheck` (no model call) or `readiness`.
     #[serde(default)]
     pub stopped_at: Option<String>,
+    /// Run stage by stage (`goldfish --step`); every answer still read the current doc.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stepped: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -205,6 +211,7 @@ impl Review {
             assumptions: vec![],
             skipped: vec![],
             stopped_at: None,
+            stepped: false,
         }
     }
 
@@ -249,22 +256,22 @@ const SCHEMAS: [(Stage, &str, &str); 6] = [
     (
         Stage::Comprehension,
         "In your own words, state the problem the document solves, how the system works today in the area it changes, and the change it proposes. Paraphrase before you hunt for gaps: a section whose parts you cannot connect into a paraphrase is unclear even when every term in it is defined. List every point you could not determine from what you read, including undefined terms and assumed prerequisites; flag a term only when it is specific to this project and undefined, never a general engineering term. For each, name the section where you expected the answer and 1-3 search terms you looked for there.",
-        r#"{"problem": "...", "current_mechanism": "...", "proposed_change": "...", "unclear": [{"point": "...", "section": "...", "search_terms": ["..."]}]}"#,
+        r#"{"problem": "...", "current_mechanism": "...", "proposed_change": "...", "unclear": [{"point": "...", "section": "...", "search_terms": ["..."], "detail": ""}]}"#,
     ),
     (
         Stage::Critic,
         "Act as an expert reviewer. List faulty assumptions, missing edge cases, alternatives the document ignores, gaps against the Target Standard, and risks to existing data or callers. Cite the section or file behind each finding, and copy the exact words of the document it is about into the quote field (leave it empty if the problem is something missing, and give search terms instead). Mark a finding Blocker only if building the document as written would ship a defect. Report only real problems; an empty list is a valid answer.",
-        r#"{"findings": [{"severity": "Blocker | Major | Nit", "issue": "...", "cites": "...", "quote": "...", "search_terms": ["..."]}]}"#,
+        r#"{"findings": [{"severity": "Blocker | Major | Nit", "issue": "...", "cites": "...", "quote": "...", "search_terms": ["..."], "detail": ""}]}"#,
     ),
     (
         Stage::ZoomOut,
         "Zoom out and judge the design from high altitude against the Zoom Out Standard: context sufficiency, root problem focus, simplicity and YAGNI, altitude, and reuse of what already exists. Cite the section behind each finding and copy the exact words it is about into the quote field (or give search terms if something is missing). Put any existing component that could be reused in the issue text, with its path. Mark a finding Blocker only if the objective cannot be determined from the document or the design as written cannot solve the problem; over-engineering and missed reuse are Major. Report only real problems; an empty list is a valid answer.",
-        r#"{"findings": [{"severity": "Blocker | Major | Nit", "issue": "...", "cites": "...", "quote": "...", "search_terms": ["..."]}]}"#,
+        r#"{"findings": [{"severity": "Blocker | Major | Nit", "issue": "...", "cites": "...", "quote": "...", "search_terms": ["..."], "detail": ""}]}"#,
     ),
     (
         Stage::Readiness,
         "You are the engineer who must implement this. Could you implement it correctly in one pass using only what you read, without making a design decision the document leaves open? List only questions where you would otherwise have to guess and a wrong guess would ship a defect; leave out what any reasonable choice would satisfy, and leave out how the tests are written or which test files exist yet (the build writes the tests from the acceptance criteria). For each, name the section where the answer should be, the exact words it concerns if any (copied exactly), and 1-3 search terms you looked for there.",
-        r#"{"ready": true, "blocking_questions": [{"question": "...", "section": "...", "quote": "...", "search_terms": ["..."]}]}"#,
+        r#"{"ready": true, "blocking_questions": [{"question": "...", "section": "...", "quote": "...", "search_terms": ["..."], "detail": ""}]}"#,
     ),
     (
         Stage::Invariants,
@@ -274,7 +281,7 @@ const SCHEMAS: [(Stage, &str, &str); 6] = [
     (
         Stage::CodebaseDetails,
         "Check every statement the document makes about how the existing code works today (files, functions, flags, constants, data formats, error handling) against the source files you read. Mark a finding Blocker only when the document states current behavior that the code contradicts, or says a file, function, field or flag exists now inside a file you read and it does not; quote the document's exact words in the quote field and name the file that contradicts it in cites. A claim about a file you were not given is not a contradiction: report it as Major and ask for the file to be linked. Behavior the change depends on that the document leaves out (validation, defaults, edge cases, failure handling in the code it touches) is Major; anything else is Nit. Files the Implementation map will create are not findings, and the map lists files without Create or Modify marks by design, so do not report that. Report only real problems; an empty list is a valid answer.",
-        r#"{"findings": [{"severity": "Blocker | Major | Nit", "issue": "...", "cites": "...", "quote": "...", "search_terms": ["..."]}]}"#,
+        r#"{"findings": [{"severity": "Blocker | Major | Nit", "issue": "...", "cites": "...", "quote": "...", "search_terms": ["..."], "detail": ""}]}"#,
     ),
 ];
 
@@ -343,7 +350,7 @@ pub fn prompt(stage: Stage, doc: &Doc, root: &Path, reads_files: bool) -> String
 /// Output costs most and takes longest, so every stage is asked for a short answer.
 /// A list keeps the most important items (a Blocker before a Nit), so a cap never hides
 /// the one that blocks; egm-dsh's own checks are not affected.
-pub const BRIEF_ANSWERS: &str = "Be brief: at most 5 items in any list, most important first, and at most 40 words in any text field.";
+pub const BRIEF_ANSWERS: &str = "Be brief: at most 5 items in any list, most important first, and at most 40 words in any text field except \"detail\". In \"detail\" you may explain an item at the length it needs (at most 150 words): your reasoning, how it connects to other items, how sure you are. Leave it empty when the short field says it all; it is shown to the author and never decides the verdict.";
 
 /// `EgmVote`: count the readiness readers whose questions still count after grounding
 /// and the verifier. Without a strict majority objecting, those questions are dropped by
@@ -509,6 +516,7 @@ fn push_criteria(alarms: &mut Vec<Alarm>, doc: &Doc) {
             skip_verify: false,
             caught_by: None,
             vote: None,
+            detail: String::new(),
         });
     }
 }
@@ -534,6 +542,7 @@ fn push_diagrams(alarms: &mut Vec<Alarm>, doc: &Doc, check: &crate::diagram::Che
             skip_verify: false,
             caught_by: None,
             vote: None,
+            detail: String::new(),
         });
     }
 }
@@ -559,6 +568,7 @@ fn push_checklist(alarms: &mut Vec<Alarm>, doc: &Doc, items: &[crate::verify::It
             skip_verify: false,
             caught_by: None,
             vote: None,
+            detail: String::new(),
         });
     }
 }
@@ -836,6 +846,239 @@ fn finish(who: &Reviewers, doc: &Doc, root: &Path, texts: &[Option<String>; 6], 
     (review, pass)
 }
 
+/// `goldfish --step`: the order a person sees the stages in, big picture first, as in
+/// upstream EGM's interactive review (zoom-out, comprehension, critic, then readiness).
+pub const STEP_ORDER: [Stage; 6] = [Stage::ZoomOut, Stage::Comprehension, Stage::Critic, Stage::CodebaseDetails, Stage::Readiness, Stage::Invariants];
+
+/// One stage's answer in a stepped review, and the revision of the doc and its linked
+/// files it was given.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StepAnswer {
+    pub stage: Stage,
+    pub revision: String,
+    pub text: Option<String>,
+    /// Readiness readers after the first.
+    #[serde(default)]
+    pub extra: Vec<Option<String>>,
+}
+
+impl StepAnswer {
+    /// A usable answer: every reviewer of the stage replied.
+    pub fn ok(&self) -> bool {
+        self.text.is_some() && self.extra.iter().all(Option::is_some)
+    }
+}
+
+/// A stepped review in progress (`.egm-dsh/steps/<feature>.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StepState {
+    /// Stages shown so far, in the order first shown.
+    pub shown: Vec<Stage>,
+    /// The latest answer per stage.
+    pub answers: Vec<StepAnswer>,
+    /// Every model call this stepped review made, for its cost.
+    pub calls: Vec<Call>,
+    /// The revision whose egm-dsh checks were shown before the first model call.
+    pub precheck_shown: Option<String>,
+}
+
+impl StepState {
+    pub fn answer(&self, s: Stage) -> Option<&StepAnswer> {
+        self.answers.iter().find(|a| a.stage == s)
+    }
+
+    fn put(&mut self, a: StepAnswer) {
+        let s = a.stage;
+        self.answers.retain(|x| x.stage != s);
+        self.answers.push(a);
+        if !self.shown.contains(&s) {
+            self.shown.push(s);
+        }
+    }
+}
+
+/// What `goldfish --step` does next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepPlan {
+    /// Show egm-dsh's own alarms first: no model call.
+    Precheck,
+    /// Run the next stage not yet shown.
+    Run(Stage),
+    /// The doc or a linked file changed since this stage was shown: run it again.
+    Rerun(Stage),
+    /// Every stage was shown: run again each whose answer is stale or failed, then decide.
+    Finish(Vec<Stage>),
+}
+
+/// The step rule. Mirrors `EgmStep.plan` in proofs/EgmGate.lean. The verdict comes only
+/// from `Finish`, after every stage was shown, and only from answers given on the current
+/// revision (the stale ones are run again first), so it is the verdict of a full round.
+pub fn step_plan(order: &[Stage], st: &StepState, cur: &str, precheck_alarms: bool) -> StepPlan {
+    let revision = |s: Stage| st.answer(s).map(|a| a.revision.as_str());
+    if st.shown.is_empty() && precheck_alarms && st.precheck_shown.as_deref() != Some(cur) {
+        return StepPlan::Precheck;
+    }
+    if let Some(&last) = st.shown.last()
+        && revision(last) != Some(cur)
+    {
+        return StepPlan::Rerun(last);
+    }
+    match order.iter().find(|s| !st.shown.contains(s)) {
+        Some(&next) => StepPlan::Run(next),
+        None => StepPlan::Finish(order.iter().copied().filter(|s| !st.answer(*s).is_some_and(|a| a.revision == cur && a.ok())).collect()),
+    }
+}
+
+/// The revision a stepped review tracks: the doc and every file a goldfish may read.
+pub fn revision(doc: &Doc, root: &Path) -> String {
+    format!("{:016x}", crate::doc::hash(&corpus(doc, root)) ^ doc.hash().rotate_left(1))
+}
+
+/// The outcome of one `goldfish --step`.
+pub enum StepOutcome {
+    /// egm-dsh's own checks found gaps; no model was called.
+    Precheck(Vec<Alarm>),
+    /// One stage ran. `preview` holds its answer, grounded but not verified.
+    Shown { stage: Stage, rerun: bool, preview: Box<Review>, next: Option<Stage> },
+    /// Every stage was shown: the full review, decided exactly as `review` decides it.
+    Done(Box<Review>),
+}
+
+/// Run one stage (all readiness readers for readiness) in the reading room.
+fn run_stage_for_step(who: &Reviewers, doc: &Doc, root: &Path, room: &Room, st: Stage, rev: &str) -> (StepAnswer, Vec<Call>) {
+    let (agent, role_name) = match st {
+        Stage::ZoomOut => (who.zoom.unwrap_or(who.critic), "goldfish-critic"),
+        Stage::Critic | Stage::CodebaseDetails => (who.critic, "goldfish-critic"),
+        _ => (who.reader, "goldfish"),
+    };
+    let n = if st == Stage::Readiness { who.votes.max(1) } else { 1 };
+    let outs: Vec<Outcome> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..n).map(|_| s.spawn(|| run_one(agent, Role::Goldfish(st), stage_key(st), role_name, prompt(st, doc, root, agent.reads_files()), doc, room))).collect();
+        hs.into_iter().map(|h| h.join().expect("reviewer thread")).collect()
+    });
+    let mut texts = outs.iter().map(|o| o.text.clone());
+    let text = texts.next().flatten();
+    let extra: Vec<Option<String>> = texts.collect();
+    (StepAnswer { stage: st, revision: rev.to_string(), text, extra }, outs.into_iter().map(|o| o.call).collect())
+}
+
+/// One stage's answer as a review a person can read: its alarms grounded (quotes not in
+/// the doc are dropped), no verifier, no verdict.
+fn step_preview(doc: &Doc, root: &Path, a: &StepAnswer) -> Review {
+    let mut r = Review::empty(doc, Verdict::Incomplete);
+    let text = a.text.as_deref();
+    let critic: Option<Critic> = text.and_then(parse);
+    let mut readers: Vec<Readiness> = Vec::new();
+    match a.stage {
+        Stage::Comprehension => r.comprehension = text.and_then(parse),
+        Stage::Critic => r.critic = critic.clone(),
+        Stage::ZoomOut => r.zoom_out = critic.clone(),
+        Stage::CodebaseDetails => r.codebase_details = critic.clone(),
+        Stage::Readiness => {
+            readers = std::iter::once(&a.text).chain(&a.extra).filter_map(|t| t.as_deref().and_then(parse)).collect();
+            r.readiness = readers.first().cloned();
+        }
+        Stage::Invariants => r.invariants = text.and_then(parse),
+    }
+    if !a.ok() || (a.stage != Stage::Readiness && text.and_then(parse::<serde_json::Value>).is_none()) {
+        r.failed = vec![a.stage];
+    }
+    let mut alarms = collect_alarms(
+        &[],
+        &[],
+        StageAnswers {
+            comprehension: r.comprehension.as_ref(),
+            critic: r.critic.as_ref(),
+            zoom_out: r.zoom_out.as_ref(),
+            codebase_details: r.codebase_details.as_ref(),
+            ..Default::default()
+        },
+        &[],
+    );
+    for (k, rd) in readers.iter().enumerate() {
+        for mut x in collect_alarms(&[], &[], StageAnswers { readiness: Some(rd), ..Default::default() }, &[]) {
+            x.id = alarms.len() + 1;
+            x.vote = (readers.len() > 1).then_some(k);
+            alarms.push(x);
+        }
+    }
+    let corpus = corpus(doc, root);
+    for x in alarms.iter_mut() {
+        alarm::ground(x, doc, &corpus);
+    }
+    r.alarms = alarms;
+    if readers.len() > 1 {
+        r.readiness_votes = readers;
+    }
+    r
+}
+
+/// One step of `goldfish --step` (see `step_plan`). Combined mode and a cross-family
+/// critic are refused by the caller.
+pub fn review_step(who: &Reviewers, doc: &Doc, root: &Path, st: &mut StepState) -> StepOutcome {
+    let order: Vec<Stage> = STEP_ORDER.iter().copied().filter(|s| !who.off.contains(s)).collect();
+    let rev = revision(doc, root);
+    let (_, _, pre) = precheck(doc, who.limits, who.verification, &who.diagrams);
+    let plan = step_plan(&order, st, &rev, !pre.is_empty());
+    if plan == StepPlan::Precheck {
+        st.precheck_shown = Some(rev);
+        return StepOutcome::Precheck(pre);
+    }
+    let mut files = vec![doc.path.clone()];
+    files.extend(doc.context_files(root));
+    let stage = match crate::stage::Stage::new(root, &files) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            crate::ui::warn(&format!("could not prepare the goldfish reading room ({e:#}); reviewers that read files are not run"));
+            None
+        }
+    };
+    let escapes = std::sync::Mutex::new(Vec::new());
+    let room = Room { stage: stage.as_ref(), escapes: &escapes };
+    match plan {
+        StepPlan::Precheck => unreachable!("handled above"),
+        StepPlan::Run(s) | StepPlan::Rerun(s) => {
+            let rerun = matches!(plan, StepPlan::Rerun(_));
+            let (a, calls) = run_stage_for_step(who, doc, root, &room, s, &rev);
+            st.calls.extend(calls);
+            let mut preview = step_preview(doc, root, &a);
+            preview.escapes = escapes.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            st.put(a);
+            let next = order.iter().copied().find(|x| !st.shown.contains(x));
+            StepOutcome::Shown { stage: s, rerun, preview: Box::new(preview), next }
+        }
+        StepPlan::Finish(stale) => {
+            let fresh: Vec<(StepAnswer, Vec<Call>)> = std::thread::scope(|sc| {
+                let hs: Vec<_> = stale.iter().map(|&s| sc.spawn({ let (rev, room) = (&rev, &room); move || run_stage_for_step(who, doc, root, room, s, rev) })).collect();
+                hs.into_iter().map(|h| h.join().expect("reviewer thread")).collect()
+            });
+            for (a, calls) in fresh {
+                st.calls.extend(calls);
+                st.put(a);
+            }
+            let idx = |s: Stage| STAGES.iter().position(|x| *x == s).expect("stage in STAGES");
+            let mut texts: [Option<String>; 6] = Default::default();
+            let mut ran = [false; 6];
+            let mut extra: Vec<Option<String>> = Vec::new();
+            for s in &order {
+                // Every answer used here was given on the current revision (`EgmStep`).
+                let a = st.answer(*s).filter(|a| a.revision == rev);
+                texts[idx(*s)] = a.and_then(|a| a.text.clone());
+                if *s == Stage::Readiness {
+                    extra = a.map(|a| a.extra.clone()).unwrap_or_default();
+                }
+                ran[idx(*s)] = true;
+            }
+            let (mut review, _) = finish(who, doc, root, &texts, &ran, &extra, st.calls.clone(), None, &room, vec![]);
+            review.escapes = escapes.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            review.reading_room = stage.as_ref().map(|s| s.files.clone()).unwrap_or_default();
+            review.stepped = true;
+            StepOutcome::Done(Box::new(review))
+        }
+    }
+}
+
 /// The verdict rule. Mirrors `EgmFailFast.verdict`: READY needs the pass rule and no
 /// skipped stage; a failed stage makes the review incomplete.
 pub fn verdict(failed: bool, pass: bool, skipped: usize) -> Verdict {
@@ -893,6 +1136,7 @@ pub fn collect_alarms(missing_sections: &[String], unchecked: &[String], answers
             skip_verify: false,
             caught_by: None,
             vote: None,
+            detail: ask.detail,
         })
     };
     for s in missing_sections {
@@ -917,7 +1161,7 @@ pub fn collect_alarms(missing_sections: &[String], unchecked: &[String], answers
     for (src, c) in [(Source::Critic, critic), (Source::CrossCritic, cross), (Source::ZoomOut, zoom_out), (Source::CodebaseDetails, codebase_details)] {
         for f in c.map(|c| c.findings.as_slice()).unwrap_or(&[]) {
             if crate::official::is_blocker(&f.severity) {
-                push(src, Kind::Blocking, Ask { text: f.issue.clone(), section: f.cites.clone(), quote: f.quote.clone(), search_terms: f.search_terms.clone() });
+                push(src, Kind::Blocking, Ask { text: f.issue.clone(), section: f.cites.clone(), quote: f.quote.clone(), search_terms: f.search_terms.clone(), detail: f.detail.clone() });
             }
         }
     }
@@ -931,6 +1175,65 @@ pub fn collect_alarms(missing_sections: &[String], unchecked: &[String], answers
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ans(stage: Stage, rev: &str, ok: bool) -> StepAnswer {
+        StepAnswer { stage, revision: rev.into(), text: ok.then(|| "{}".into()), extra: vec![] }
+    }
+
+    #[test]
+    fn step_plan_matches_the_lean_model() {
+        use Stage::*;
+        let order = [ZoomOut, Comprehension, Critic, Readiness];
+        let mut st = StepState::default();
+        // egm-dsh's own alarms first, once per revision; none: straight to the first stage
+        assert_eq!(step_plan(&order, &st, "r1", true), StepPlan::Precheck);
+        st.precheck_shown = Some("r1".into());
+        assert_eq!(step_plan(&order, &st, "r1", true), StepPlan::Run(ZoomOut));
+        assert_eq!(step_plan(&order, &StepState::default(), "r1", false), StepPlan::Run(ZoomOut));
+        st.put(ans(ZoomOut, "r1", true));
+        assert_eq!(step_plan(&order, &st, "r1", true), StepPlan::Run(Comprehension), "the precheck is not shown again once a stage ran");
+        // the doc changed since the stage last shown: that stage again, on the new doc
+        assert_eq!(step_plan(&order, &st, "r2", false), StepPlan::Rerun(ZoomOut));
+        st.put(ans(ZoomOut, "r2", true));
+        assert_eq!(st.shown, vec![ZoomOut], "a re-run is not a new stage");
+        st.put(ans(Comprehension, "r2", true));
+        st.put(ans(Critic, "r2", false));   // failed
+        st.put(ans(Readiness, "r3", true)); // the doc changed again before readiness
+        assert_eq!(step_plan(&order, &st, "r3", false), StepPlan::Finish(vec![ZoomOut, Comprehension, Critic]), "stale or failed answers run again before the verdict");
+        // every answer current and usable: decide with no new reviewer
+        let mut all = StepState::default();
+        for s in order {
+            all.put(ans(s, "r9", true));
+        }
+        assert_eq!(step_plan(&order, &all, "r9", true), StepPlan::Finish(vec![]));
+        // a readiness reader that did not answer makes the stage unusable
+        all.put(StepAnswer { stage: Readiness, revision: "r9".into(), text: Some("{}".into()), extra: vec![None] });
+        assert_eq!(step_plan(&order, &all, "r9", false), StepPlan::Finish(vec![Readiness]));
+    }
+
+    #[test]
+    fn detail_is_kept_shown_and_never_used_to_decide() {
+        let f = |d: &str| Critic { findings: vec![Finding { severity: "Blocker".into(), issue: "x breaks y".into(), cites: "Plan".into(), quote: "q".into(), detail: d.into(), ..Finding::default() }] };
+        let (plain, long) = (f(""), f("Because y reads x before z is written, which the plan does not order; see also the retry path."));
+        let a = collect_alarms(&[], &[], StageAnswers { critic: Some(&plain), ..Default::default() }, &[]);
+        let b = collect_alarms(&[], &[], StageAnswers { critic: Some(&long), ..Default::default() }, &[]);
+        assert_eq!(b[0].detail, long.findings[0].detail);
+        // the verifier and triage never see it, and the alarm is otherwise the same
+        let strip = |mut x: Alarm| { x.detail.clear(); serde_json::to_value(x).unwrap() };
+        assert_eq!(strip(a[0].clone()), strip(b[0].clone()));
+        let vp = alarm::verification_prompt("brief", &b, &[]);
+        assert!(!vp.contains("retry path") && vp.contains("x breaks y"));
+        let ctx = crate::triage::ReviewContext::default();
+        assert!(!crate::triage::features(&b[0], &ctx, &b).to_string().contains("retry path"));
+        // an Ask parsed from a model answer keeps it; a bare string has none
+        let q: Readiness = parse(r#"{"ready": false, "blocking_questions": [{"question": "which?", "detail": "two readings"}, "bare"]}"#).unwrap();
+        assert_eq!((q.blocking_questions[0].detail.as_str(), q.blocking_questions[1].detail.as_str()), ("two readings", ""));
+        // every schema asks for it, and the brevity rule exempts it
+        for st in [Stage::Comprehension, Stage::Critic, Stage::ZoomOut, Stage::Readiness, Stage::CodebaseDetails] {
+            assert!(schema(st).1.contains("\"detail\""), "{st:?}");
+        }
+        assert!(BRIEF_ANSWERS.contains("except \"detail\"") && BRIEF_ANSWERS.contains("never decides the verdict"));
+    }
 
     #[test]
     fn verdict_matches_egm_fail_fast() {

@@ -230,7 +230,7 @@ The page you will use most. From top to bottom:
 
 3. **Design doc** as it is in the checkout, and its **revisions** (git commits that changed it).
 4. **Goldfish reviews**: each round's verdict and how many alarms it kept.
-5. **Goldfish alarms**: one row per alarm, with **Real** and **Noise** buttons for reviewers and approvers. **Comments** follow, on the whole doc, a section or an alarm.
+5. **Goldfish alarms**: one row per alarm, with **Real** and **Noise** buttons for reviewers and approvers. When the goldfish explained an alarm at more length, **Reviewer's reasoning** under it opens that explanation; it is there to help you label and fix, and it never decides the verdict. **Comments** follow, on the whole doc, a section or an alarm.
 
    ![Alarm labels and comments](screenshots/15-labels-comments.png)
 

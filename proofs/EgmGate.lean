@@ -1683,3 +1683,156 @@ example : replay (some (init 1)) [.build] = none := by decide
 example : (emit (init 1) [.goldfish true, .goldfish true, .build]).2 = [.goldfish true, .build] := rfl
 
 end EgmReplay
+
+/-!
+  `goldfish --step` (`goldfish::step_plan` and `review_step` in goldfish.rs): one stage per
+  call, for a person to fix the doc between stages. Proved for every order, history and
+  revision:
+  * `step_precheck_first`: egm-dsh's own alarms are shown before any stage, and only then;
+  * `changed_doc_reruns`: when the doc changed since the stage last shown, that stage runs
+    again (the person sees whether the fix worked);
+  * `finish_after_every_stage`: the verdict step comes only once every stage was shown,
+    and it runs again exactly the stale or failed ones (`finish_reruns_stale`);
+  * `ready_reads_only_current`: READY needs a usable answer from every stage, each given on
+    the current revision of the doc and its links — what a full round reads. With the
+    pass rule unchanged, stepping never changes what can pass.
+-/
+namespace EgmStep
+
+structure Ans where
+  stage : Nat
+  rev : Nat
+  ok : Bool
+  deriving DecidableEq, Repr
+
+def find (as : List Ans) (s : Nat) : Option Ans := as.find? (fun a => a.stage == s)
+
+/-- A usable answer on the current revision. -/
+def current (as : List Ans) (cur s : Nat) : Bool :=
+  match find as s with
+  | some a => a.rev == cur && a.ok
+  | none => false
+
+inductive Plan
+  | precheck
+  | run (s : Nat)
+  | rerun (s : Nat)
+  | finish (stale : List Nat)
+  deriving DecidableEq, Repr
+
+def next (order shown : List Nat) (as : List Ans) (cur : Nat) : Plan :=
+  match order.find? (fun s => !shown.contains s) with
+  | some s => .run s
+  | none => .finish (order.filter (fun s => !current as cur s))
+
+def plan (order shown : List Nat) (as : List Ans) (cur : Nat) (pre preShown : Bool) : Plan :=
+  if shown.isEmpty && pre && !preShown then .precheck
+  else match shown.getLast? with
+    | some l => if (find as l).map (·.rev) != some cur then .rerun l else next order shown as cur
+    | none => next order shown as cur
+
+theorem next_ne_precheck (order shown : List Nat) (as : List Ans) (cur : Nat) :
+    next order shown as cur ≠ .precheck := by
+  unfold next
+  split <;> simp
+
+theorem step_precheck_first {order shown as cur pre ps} (h : plan order shown as cur pre ps = .precheck) :
+    shown = [] := by
+  by_cases hc : (shown.isEmpty && pre && !ps) = true
+  · simp only [Bool.and_eq_true, List.isEmpty_iff] at hc
+    exact hc.1.1
+  · exfalso
+    unfold plan at h
+    rw [if_neg hc] at h
+    cases hl : shown.getLast? with
+    | none =>
+      simp only [hl] at h
+      exact next_ne_precheck _ _ _ _ h
+    | some l =>
+      simp only [hl] at h
+      by_cases hr : ((find as l).map (·.rev) != some cur) = true
+      · rw [if_pos hr] at h
+        cases h
+      · rw [if_neg hr] at h
+        exact next_ne_precheck _ _ _ _ h
+
+theorem changed_doc_reruns {order shown as cur pre ps l}
+    (hp : (shown.isEmpty && pre && !ps) = false) (hl : shown.getLast? = some l)
+    (hc : (find as l).map (·.rev) ≠ some cur) : plan order shown as cur pre ps = .rerun l := by
+  unfold plan
+  simp [hp, hl, hc]
+
+theorem next_finish {order shown as cur st} (h : next order shown as cur = .finish st) :
+    (∀ s ∈ order, shown.contains s = true) ∧ st = order.filter (fun s => !current as cur s) := by
+  unfold next at h
+  split at h
+  · cases h
+  · rename_i hf
+    cases h
+    refine ⟨fun s hs => ?_, rfl⟩
+    have := List.find?_eq_none.mp hf s hs
+    simpa using this
+
+theorem finish_after_every_stage {order shown as cur pre ps st}
+    (h : plan order shown as cur pre ps = .finish st) : ∀ s ∈ order, shown.contains s = true := by
+  unfold plan at h
+  split at h
+  · cases h
+  · split at h
+    · split at h
+      · cases h
+      · exact (next_finish h).1
+    · exact (next_finish h).1
+
+theorem finish_reruns_stale {order shown as cur pre ps st}
+    (h : plan order shown as cur pre ps = .finish st) : st = order.filter (fun s => !current as cur s) := by
+  unfold plan at h
+  split at h
+  · cases h
+  · split at h
+    · split at h
+      · cases h
+      · exact (next_finish h).2
+    · exact (next_finish h).2
+
+inductive Verdict
+  | ready | notReady | incomplete
+  deriving DecidableEq, Repr
+
+/-- The answer `finish` reads for a stage: only one given on the current revision. -/
+def used (as : List Ans) (cur s : Nat) : Option Ans := (find as s).filter (fun a => a.rev == cur)
+
+def usable (as : List Ans) (cur s : Nat) : Bool :=
+  match used as cur s with
+  | some a => a.ok
+  | none => false
+
+/-- `finish`: a stage with no usable current answer has failed (INCOMPLETE); otherwise the
+    unchanged pass rule `pass` decides. -/
+def verdict (order : List Nat) (as : List Ans) (cur : Nat) (pass : Bool) : Verdict :=
+  if order.all (usable as cur) then (if pass then .ready else .notReady) else .incomplete
+
+theorem ready_reads_only_current {order as cur pass} (h : verdict order as cur pass = .ready) :
+    ∀ s ∈ order, ∃ a, find as s = some a ∧ a.rev = cur ∧ a.ok = true := by
+  intro s hs
+  unfold verdict at h
+  by_cases ha : order.all (usable as cur) = true
+  · have hu : usable as cur s = true := List.all_eq_true.mp ha s hs
+    unfold usable used at hu
+    cases hf : find as s with
+    | none => simp [hf] at hu
+    | some a =>
+      by_cases hr : (a.rev == cur) = true
+      · simp [hf, Option.filter, hr] at hu
+        exact ⟨a, rfl, by simpa using hr, hu⟩
+      · simp [hf, Option.filter, hr] at hu
+  · simp [ha] at h
+
+-- zoom-out(1), comprehension(2), critic(3), readiness(4); the doc changes from rev 1 to 2
+example : plan [1, 2, 3, 4] [1] [⟨1, 1, true⟩] 2 false false = .rerun 1 := by decide
+example : plan [1, 2, 3, 4] [1] [⟨1, 2, true⟩] 2 false false = .run 2 := by decide
+example : plan [1, 2] [1, 2] [⟨1, 1, true⟩, ⟨2, 2, true⟩] 2 false false = .finish [1] := by decide
+example : verdict [1, 2] [⟨1, 1, true⟩, ⟨2, 2, true⟩] 2 true = .incomplete := by decide
+example : verdict [1, 2] [⟨1, 2, true⟩, ⟨2, 2, true⟩] 2 true = .ready := by decide
+
+end EgmStep

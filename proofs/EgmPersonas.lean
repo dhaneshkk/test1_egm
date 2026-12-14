@@ -10,6 +10,7 @@
   3. Opt-in: a stage that is off (invariants, codebase-details by default) adds
      no alarm, so the default round decides exactly as it did before the stage
      existed; turned on, it can only add reasons to block.
+  4. Detail: a reviewer's free-form `detail` never changes the verdict.
 -/
 
 inductive Severity where
@@ -79,6 +80,23 @@ theorem off_stage_changes_nothing (base extra : List Alarm) :
 theorem on_stage_never_unblocks (base extra : List Alarm) (h : clean (withStage true base extra) = true) :
     clean base = true :=
   adding_a_stage_never_unblocks base extra h
+
+/-! ## A reviewer's `detail` -/
+
+/-- An alarm as reported: what the gate reads (`core`) and the reviewer's free-form
+    `detail`, shown to people and the elephant (`Alarm::detail` in alarm.rs). -/
+structure Reported where
+  core   : Alarm
+  detail : String
+
+def cleanReported (rs : List Reported) : Bool := clean (rs.map Reported.core)
+
+/-- Two reviews that differ only in what their reviewers wrote in `detail` decide the
+    same: grounding, the verifier, triage and the verdict never read it. -/
+theorem detail_never_changes_the_verdict (rs ds : List Reported)
+    (h : rs.map Reported.core = ds.map Reported.core) : cleanReported rs = cleanReported ds := by
+  unfold cleanReported
+  rw [h]
 
 /-- Conversely, any surviving zoom-out alarm blocks, whatever the other stages said. -/
 theorem surviving_stage_alarm_blocks (base extra : List Alarm) (a : Alarm)

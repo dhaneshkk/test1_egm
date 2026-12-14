@@ -110,6 +110,11 @@ pub struct Alarm {
     /// Which readiness reader (from 0) raised it, when several vote (`EgmVote`).
     #[serde(default)]
     pub vote: Option<usize>,
+    /// The reviewer's own explanation, at whatever length it needed. Shown to people and
+    /// to the elephant; never read by grounding, triage, the verifier or the verdict
+    /// (`EgmPersonas.detail_never_changes_the_verdict`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
 }
 
 impl Alarm {
@@ -144,6 +149,8 @@ pub struct Ask {
     pub section: String,
     pub quote: String,
     pub search_terms: Vec<String>,
+    /// Optional longer explanation (see `Alarm::detail`).
+    pub detail: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -154,6 +161,7 @@ struct AskObj {
     section: String,
     quote: String,
     search_terms: Vec<String>,
+    detail: String,
 }
 
 /// Models sometimes answer with a bare string; accept both shapes.
@@ -168,7 +176,7 @@ impl<'de> Deserialize<'de> for Ask {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Ok(match AskIn::deserialize(d)? {
             AskIn::Text(text) => Ask { text, ..Ask::default() },
-            AskIn::Obj(o) => Ask { text: o.text, section: o.section, quote: o.quote, search_terms: o.search_terms },
+            AskIn::Obj(o) => Ask { text: o.text, section: o.section, quote: o.quote, search_terms: o.search_terms, detail: o.detail },
         })
     }
 }
@@ -374,6 +382,7 @@ mod tests {
             skip_verify: false,
             caught_by: None,
             vote: None,
+            detail: String::new(),
         }
     }
 
