@@ -74,9 +74,11 @@ def main():
     first = main_reqs[0] if main_reqs else {}
     rendered = json.dumps(first, ensure_ascii=False)
     tools = [t.get("name") for t in first.get("tools", [])]
-    skill_body = (UPSTREAM / "skills" / "egm_review" / "SKILL.md").read_text()
-    marker = "Consolidate observations into actionable tasks by priority"   # a line from the skill body, not its description
-    assert marker in skill_body
+    # upstream renamed skills/egm_review to skills/egm-review after 3d0b348
+    skill_dir = next(d for d in (UPSTREAM / "skills" / "egm-review", UPSTREAM / "skills" / "egm_review") if d.is_dir())
+    skill_body = (skill_dir / "SKILL.md").read_text()
+    # a line from the skill body, not its description (the wording changed upstream; take whichever is there)
+    marker = next(m for m in ("Traceability Matrix", "Consolidate observations into actionable tasks by priority") if m in skill_body)
     checks = {
         "dsh ran the turn": out["exit"] == 0 and out["error"] is None,
         "the request reached the model": bool(main_reqs),

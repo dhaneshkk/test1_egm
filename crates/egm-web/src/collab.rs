@@ -29,9 +29,23 @@ fn event(kind: &str, p: &str, slug: &str, actor: &str, data: Value) -> AuditEven
     AuditEvent { kind: kind.into(), project: p.into(), feature: slug.into(), actor: actor.into(), data }
 }
 
-/// The alarms of every goldfish round a reviewer can label: `(round, id, text, kind, kept)`.
+/// One goldfish alarm a reviewer can label.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlarmRow {
+    pub round: u32,
+    pub id: i64,
+    pub text: String,
+    pub kind: String,
+    pub kept: bool,
+    /// Which stage raised it (`critic`, `zoom-out`, `codebase-details`, `egm`, …).
+    pub source: String,
+    /// The goldfish's longer explanation, if it gave one; shown, never used to decide.
+    pub detail: String,
+}
+
+/// The alarms of every goldfish round a reviewer can label.
 /// Notes are left out: they are never counted against the doc, so they predict nothing.
-pub fn alarms(reviews: &[(u32, Value)]) -> Vec<(u32, i64, String, String, bool)> {
+pub fn alarms(reviews: &[(u32, Value)]) -> Vec<AlarmRow> {
     let mut out = vec![];
     for (n, r) in reviews {
         for a in r["alarms"].as_array().into_iter().flatten() {
@@ -39,8 +53,15 @@ pub fn alarms(reviews: &[(u32, Value)]) -> Vec<(u32, i64, String, String, bool)>
             if kind == "note" {
                 continue;
             }
-            let kept = a["status"].as_str().is_some_and(|s| s != "dropped");
-            out.push((*n, a["id"].as_i64().unwrap_or(0), a["text"].as_str().unwrap_or("").to_string(), kind, kept));
+            out.push(AlarmRow {
+                round: *n,
+                id: a["id"].as_i64().unwrap_or(0),
+                text: a["text"].as_str().unwrap_or("").to_string(),
+                kind,
+                kept: a["status"].as_str().is_some_and(|s| s != "dropped"),
+                source: a["source"].as_str().unwrap_or("").to_string(),
+                detail: a["detail"].as_str().unwrap_or("").trim().to_string(),
+            });
         }
     }
     out
@@ -79,8 +100,8 @@ pub async fn label(cx: &Cx, Form(form): Form<LabelForm>) -> Result<SeeOther> {
         return Err(bad_request("label must be valid or noise").into());
     }
     let co = app(cx).cfg.project(p).map(|c| c.checkout.clone()).ok_or_else(not_found)?;
-    let found = alarms(&checkout::reviews(&co, slug)).into_iter().find(|(n, id, ..)| *n == form.round && *id == form.alarm);
-    let Some((_, _, _, _, kept)) = found else { return Err(not_found().into()) };
+    let found = alarms(&checkout::reviews(&co, slug)).into_iter().find(|a| a.round == form.round && a.id == form.alarm);
+    let Some(AlarmRow { kept, .. }) = found else { return Err(not_found().into()) };
     let data = json!({"round": form.round, "alarm": form.alarm, "label": form.label, "kept": kept, "doc_hash": st.doc_hash});
     authz::record_now(cx, event("alarm.labelled", p, slug, &v.id, data)).await?;
     db::touch(&*app(cx).db, &v.id, p, slug).await.ah()?;
@@ -238,10 +259,14 @@ pub async fn collab_panel(cx: &Cx, p: &str, slug: &str) -> Result<impl View> {
             <p class="muted">"Label each alarm: was it a real gap in the doc, or noise? Your labels score the goldfish (Metrics)."</p>
             <table id="alarm-table">
                 <tr><th>"Round"</th><th>"Alarm"</th><th>"Goldfish"</th><th>"Label"</th></tr>
-                for (n, id, text, kind, kept) in &alarm_rows {
+                for AlarmRow { round: n, id, text, kind, kept, source, detail } in &alarm_rows {
                     <tr data-alarm=(format!("{n}:{id}"))>
                         <td>(*n)</td>
-                        <td>(text)<div class="muted">(kind)</div></td>
+                        <td>(text)<div class="muted">(kind)(if source.is_empty() { String::new() } else { format!(" · from {source}") })</div>
+                            if !detail.is_empty() {
+                                <details class="detail"><summary>"Reviewer's reasoning"</summary><p>(detail)</p></details>
+                            }
+                        </td>
                         <td class=(if *kept { "bad" } else { "muted" })>(if *kept { "kept" } else { "dropped" })</td>
                         <td>
                             if let Some((l, by)) = labels.get(&(*n as i32, *id as i32)) {
@@ -277,7 +302,7 @@ pub async fn collab_panel(cx: &Cx, p: &str, slug: &str) -> Result<impl View> {
                 <select name="target">
                     <option value="doc">"The whole doc"</option>
                     for s in &targets { <option value=(format!("section:{s}"))>("Section: ".to_string() + s)</option> }
-                    for (n, id, ..) in &alarm_rows { <option value=(format!("alarm:{n}:{id}"))>(format!("Alarm {id} (round {n})"))</option> }
+                    for AlarmRow { round: n, id, .. } in &alarm_rows { <option value=(format!("alarm:{n}:{id}"))>(format!("Alarm {id} (round {n})"))</option> }
                 </select>
                 <br>
                 <textarea name="text" rows="3" cols="70" required="required" maxlength="4000"></textarea>
@@ -356,12 +381,13 @@ mod tests {
     #[test]
     fn notes_are_not_labelled_and_dropped_alarms_are_not_kept() {
         let r = json!({"alarms": [
-            {"id": 1, "kind": "blocking", "status": "confirmed", "text": "a"},
+            {"id": 1, "kind": "blocking", "status": "confirmed", "text": "a", "detail": " the reviewer's reasoning "},
             {"id": 2, "kind": "question", "status": "dropped", "text": "b"},
             {"id": 3, "kind": "note", "status": "open", "text": "c"},
             {"id": 4, "kind": "question", "status": "open", "text": "d"}
         ]});
         let a = alarms(&[(1, r)]);
-        assert_eq!(a.iter().map(|x| (x.1, x.4)).collect::<Vec<_>>(), [(1, true), (2, false), (4, true)]);
+        assert_eq!(a.iter().map(|x| (x.id, x.kept)).collect::<Vec<_>>(), [(1, true), (2, false), (4, true)]);
+        assert_eq!(a.iter().map(|x| x.detail.as_str()).collect::<Vec<_>>(), ["the reviewer's reasoning", "", ""], "detail is optional and trimmed");
     }
 }

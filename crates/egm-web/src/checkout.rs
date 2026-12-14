@@ -81,6 +81,44 @@ pub fn reviews(checkout: &Path, slug: &str) -> Vec<(u32, Value)> {
     out
 }
 
+/// A stepped goldfish review (`egm-dsh goldfish --step`) as the run panel shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepProgress {
+    /// The stages a stepped review runs here, in order, with whether each was shown.
+    pub stages: Vec<(&'static str, bool)>,
+    /// The project reviews in one combined session, so it cannot step.
+    pub combined: bool,
+}
+
+impl StepProgress {
+    pub fn started(&self) -> bool {
+        self.stages.iter().any(|(_, shown)| *shown)
+    }
+
+    /// The stage the next step runs; `None` once every stage was shown (the next step decides).
+    pub fn next(&self) -> Option<&'static str> {
+        self.stages.iter().find(|(_, shown)| !shown).map(|(n, _)| *n)
+    }
+}
+
+/// Read from the checkout: the project's config (which stages are on) and the stepped
+/// review in progress, if any. Anything unreadable reads as the defaults, nothing shown.
+pub fn step_progress(checkout: &Path, slug: &str) -> StepProgress {
+    use egm_core::goldfish::{stage_name, step_order, StepState};
+    let egm = checkout.join(".egm-dsh");
+    let config: egm_core::project::Config =
+        std::fs::read_to_string(egm.join("config.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let state: StepState = if valid_name(slug) {
+        std::fs::read_to_string(egm.join("steps").join(format!("{slug}.json"))).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    } else {
+        StepState::default()
+    };
+    StepProgress {
+        stages: step_order(&config.off_stages()).into_iter().map(|s| (stage_name(s), state.shown.contains(&s))).collect(),
+        combined: config.goldfish_mode == egm_core::project::GoldfishMode::Combined,
+    }
+}
+
 /// The evidence record `egm-dsh gate` wrote, if any.
 pub fn evidence(checkout: &Path, slug: &str) -> Option<Value> {
     if !valid_name(slug) {
@@ -101,6 +139,33 @@ mod tests {
             assert_eq!(doc_path(c, bad), None, "{bad}");
         }
         assert!(valid_commit("abc1234") && !valid_commit("abc") && !valid_commit("--help") && !valid_commit("HEAD~1"));
+    }
+
+    #[test]
+    fn step_progress_follows_the_config_and_the_stepped_review() {
+        let dir = std::env::temp_dir().join(format!("egm-web-steps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".egm-dsh/steps")).unwrap();
+        // no config, nothing started: the default stages, nothing shown
+        let none = step_progress(&dir, "f");
+        assert_eq!(none.stages.iter().map(|s| s.0).collect::<Vec<_>>(), ["zoom-out", "comprehension", "critic", "readiness"]);
+        assert!(!none.started() && none.next() == Some("zoom-out") && !none.combined);
+        // codebase-details on, two stages shown
+        let mut cfg = egm_core::project::Config { codebase_details_stage: true, ..Default::default() };
+        std::fs::write(dir.join(".egm-dsh/config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+        std::fs::write(dir.join(".egm-dsh/steps/f.json"), r#"{"shown": ["zoom-out", "comprehension"]}"#).unwrap();
+        let s = step_progress(&dir, "f");
+        assert_eq!(s.stages, [("zoom-out", true), ("comprehension", true), ("critic", false), ("codebase-details", false), ("readiness", false)]);
+        assert_eq!((s.started(), s.next()), (true, Some("critic")));
+        // every stage shown: the next click decides
+        std::fs::write(dir.join(".egm-dsh/steps/f.json"), r#"{"shown": ["zoom-out", "comprehension", "critic", "codebase-details", "readiness"]}"#).unwrap();
+        assert_eq!(step_progress(&dir, "f").next(), None);
+        // a bad name never reads a path; combined mode cannot step
+        assert!(!step_progress(&dir, "../f").started());
+        cfg.goldfish_mode = egm_core::project::GoldfishMode::Combined;
+        std::fs::write(dir.join(".egm-dsh/config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(step_progress(&dir, "f").combined);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

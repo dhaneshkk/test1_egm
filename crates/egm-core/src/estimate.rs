@@ -131,6 +131,8 @@ pub struct Settings {
     pub votes: u64,
     /// Whether the display-only invariants stage runs.
     pub invariants: bool,
+    /// Whether the codebase-details stage runs (a critic-model session).
+    pub codebase_details: bool,
 }
 
 /// One goldfish round.
@@ -142,7 +144,7 @@ pub fn goldfish_round(s: &Settings) -> Plan {
     if s.parallel {
         // comprehension, each readiness reader, and invariants when it is on
         m.insert("goldfish", 1 + s.votes.max(1) + u64::from(s.invariants));
-        m.insert("goldfish-critic", 2);
+        m.insert("goldfish-critic", 2 + u64::from(s.codebase_details));
     } else {
         m.insert("goldfish", 1);
     }
@@ -216,7 +218,7 @@ mod tests {
     use super::*;
 
     fn s(parallel: bool, verify: bool, cross: bool, fail_fast: bool, pre: usize) -> Settings {
-        Settings { parallel, verify, cross, fail_fast, precheck_alarms: pre, votes: 1, invariants: true }
+        Settings { parallel, verify, cross, fail_fast, precheck_alarms: pre, votes: 1, invariants: true, codebase_details: false }
     }
 
     #[test]
@@ -233,6 +235,8 @@ mod tests {
         let d = Settings { votes: 3, invariants: false, ..s(true, true, false, false, 0) };
         assert_eq!(goldfish_round(&d).sessions["goldfish"], 4);
         assert_eq!(total(goldfish_round(&d)), 7);
+        // codebase-details on: one critic session more
+        assert_eq!(total(goldfish_round(&Settings { codebase_details: true, ..d })), 8);
         // combined mode keeps one session whatever the vote setting
         assert_eq!(total(goldfish_round(&Settings { votes: 3, ..s(false, false, false, false, 0) })), 1);
     }

@@ -90,6 +90,9 @@ struct RunForm {
     s4: Option<String>,
     s5: Option<String>,
     s6: Option<String>,
+    /// For `goldfish`: `step` (one reviewer) or `restart` (drop the stepped review, then one reviewer).
+    #[serde(default)]
+    mode: String,
 }
 
 #[route(POST "/p/{project}/f/{feature}/run")]
@@ -104,6 +107,12 @@ pub async fn run(cx: &Cx, Form(form): Form<RunForm>) -> Result<SeeOther> {
     let args = match form.command.as_str() {
         "say" => json!({"text": form.text}),
         "draft" => json!({"sections": sections}),
+        "goldfish" => match form.mode.as_str() {
+            "" => json!({}),
+            "step" => json!({"step": true}),
+            "restart" => json!({"step": true, "restart": true}),
+            m => return Err(bad_request(format!("unknown review mode `{m}`")).into()),
+        },
         _ => json!({}),
     };
     if let Err(e) = argv(&form.command, slug, &args) {
@@ -132,10 +141,24 @@ fn label_class(j: &db::JobRow) -> &'static str {
     }
 }
 
+/// A job's command as lists show it: a stepped goldfish review says so.
+pub fn command_label(j: &db::JobRow) -> String {
+    match (j.command.as_str(), j.args["step"] == true) {
+        ("goldfish", true) => "goldfish, one stage".into(),
+        _ => j.command.clone(),
+    }
+}
+
 /// The words a person gave the job (idea, answer, sections), for lists and the chat.
 pub fn summary(j: &db::JobRow) -> String {
     if let Some(t) = j.args["text"].as_str() {
         return t.chars().take(120).collect();
+    }
+    if j.args["restart"] == true {
+        return "step by step, starting over".into();
+    }
+    if j.args["step"] == true {
+        return "step by step: one reviewer".into();
     }
     j.args["sections"].as_array().filter(|a| !a.is_empty()).map(|a| a.iter().filter_map(|s| s.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()
 }
@@ -165,7 +188,7 @@ pub async fn job_page(cx: &Cx) -> Result<impl View> {
             if feature_exists { <a href=(format!("/p/{p}/f/{}", j.feature))>(&j.feature)</a> } else { (&j.feature) }
             " / "<a href=(format!("/p/{p}/jobs"))>"jobs"</a>
         </p>
-        <h1>"Job "(j.id)": "(&j.command)" "(&j.feature)</h1>
+        <h1>"Job "(j.id)": "(command_label(&j))" "(&j.feature)</h1>
         <p>
             <span id="job-state" class=(label_class(&j)) data-state=(&j.state)>(&lab)</span>
             " · queued by "(who)" "(crate::app::when(&j.queued_at))
@@ -262,7 +285,7 @@ pub async fn jobs_page(cx: &Cx) -> Result<impl View> {
                 for j in &rows {
                     <tr data-job=(j.id.to_string()) data-state=(&j.state)>
                         <td><a href=(format!("/p/{p}/jobs/{}", j.id))>(j.id)</a></td>
-                        <td>(&j.feature)</td><td>(&j.command)</td>
+                        <td>(&j.feature)</td><td>(command_label(j))</td>
                         <td class=(label_class(j))>(label(j))</td><td>(j.tokens)</td>
                         <td class="nowrap">(crate::app::when(&j.queued_at))</td>
                     </tr>
@@ -319,6 +342,13 @@ pub async fn run_panel(cx: &Cx, p: &str, slug: &str) -> Result<impl View> {
     let estimated = usage.iter().any(|u| u.5);
     let recent: Vec<db::JobRow> = jobs.iter().take(10).cloned().collect();
     let buttons: Vec<(&str, &str)> = COMMANDS.iter().filter(|(c, _)| ["goldfish", "build", "review", "gate"].contains(c)).copied().collect();
+    let co = a.cfg.project(p).map(|c| c.checkout.clone()).ok_or_else(not_found)?;
+    let steps = crate::checkout::step_progress(&co, slug);
+    let step_label = match (steps.started(), steps.next()) {
+        (false, Some(n)) => format!("Review the first stage: {n}"),
+        (true, Some(n)) => format!("Review the next stage: {n}"),
+        (_, None) => "Give the verdict".to_string(),
+    };
     Ok(view! {
         <h2 id="chat">"Design chat"</h2>
         if chat.is_empty() { <p class="muted">"This feature was not started from the app, so there is no chat here."</p> } else {
@@ -361,6 +391,32 @@ pub async fn run_panel(cx: &Cx, p: &str, slug: &str) -> Result<impl View> {
                 }
             </div>
             <p class="muted">"egm-dsh decides whether a step may run: a build before a goldfish passes the doc fails in its job, as on the command line."</p>
+
+            <div id="step-review">
+                <h3>"Step-by-step review"</h3>
+                if steps.combined {
+                    <p class="muted">"This project reviews each doc in one combined session (the economy preset), so its reviewers cannot run one at a time. Use Goldfish above."</p>
+                } else {
+                    <p class="muted">"One fresh reviewer per click, big picture first. Read what it found, fix the doc, and click again: if the doc changed, the stage you just saw runs again on the new version. Once every stage has been shown, the next click checks the alarms and gives the verdict, decided exactly as Goldfish decides it."</p>
+                    <ol id="step-stages">
+                        for (name, shown) in &steps.stages {
+                            <li class=(if *shown { "ok" } else { "pending" }) data-stage=(*name)>(*name)<span class="muted">(if *shown { " — shown" } else { " — not yet" })</span></li>
+                        }
+                    </ol>
+                    <form method="POST" action=(format!("/p/{p}/f/{slug}/run")) style="display:inline-block;margin:0 8px 8px 0">
+                        <input type="hidden" name="command" value="goldfish">
+                        <input type="hidden" name="mode" value="step">
+                        <button data-command="goldfish-step">(&step_label)</button>
+                    </form>
+                    if steps.started() {
+                        <form method="POST" action=(format!("/p/{p}/f/{slug}/run")) style="display:inline-block;margin:0 8px 8px 0">
+                            <input type="hidden" name="command" value="goldfish">
+                            <input type="hidden" name="mode" value="restart">
+                            <button data-command="goldfish-restart" title="Drop the stepped review in progress and run the first stage again">"Start over"</button>
+                        </form>
+                    }
+                }
+            </div>
         }
 
         <h2 id="jobs">"Jobs"</h2>
@@ -369,7 +425,7 @@ pub async fn run_panel(cx: &Cx, p: &str, slug: &str) -> Result<impl View> {
                 <tr><th>"Job"</th><th>"Command"</th><th>"State"</th><th>"Tokens"</th><th>"Queued"</th></tr>
                 for j in &recent {
                     <tr data-command=(&j.command)>
-                        <td><a href=(format!("/p/{p}/jobs/{}", j.id))>(j.id)</a></td><td>(&j.command)</td>
+                        <td><a href=(format!("/p/{p}/jobs/{}", j.id))>(j.id)</a></td><td>(command_label(j))</td>
                         <td class=(label_class(j))>(label(j))</td><td>(j.tokens)</td><td class="nowrap">(crate::app::when(&j.queued_at))</td>
                     </tr>
                 }

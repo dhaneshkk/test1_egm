@@ -172,11 +172,22 @@ impl Mock {
                 f.push(json!({"severity": "Nit", "issue": "The plan stays at the right altitude and reuses `notes.json` instead of new storage.", "cites": "Technical plan"}));
                 json!({ "findings": f })
             }
+            Stage::CodebaseDetails => {
+                // A doc that says how linked code works today, and gets it wrong, is contradicted.
+                let mut f = Vec::new();
+                if lower.contains("ids are never reused") {
+                    f.push(json!({"severity": "Blocker", "issue": "The doc says ids are never reused, but `add` assigns `len(notes) + 1`, so deleting a note frees its id.", "cites": "jot/cli.py",
+                        "quote": "ids are never reused", "search_terms": []}));
+                }
+                f.push(json!({"severity": "Nit", "issue": "The doc's description of the note format matches `jot/cli.py`.", "cites": "jot/cli.py"}));
+                json!({ "findings": f })
+            }
             Stage::Readiness => {
                 let mut q = Vec::new();
                 if gap {
                     q.push(json!({"question": "The plan changes the stored note format. What happens to notes saved before this change, which have no such field?",
-                        "section": "Technical plan", "search_terms": old_data_terms}));
+                        "section": "Technical plan", "search_terms": old_data_terms,
+                        "detail": "notes.json already holds notes written by the current code, and the plan reads `tags` from every note. If an old note has no `tags` key, `list --tag` either crashes on it or silently skips it, and I cannot tell which the doc intends. A migration, a default, or a rewrite on load would each settle it."}));
                 }
                 if map_empty {
                     q.push(json!({"question": "Which files change? The Implementation map lists none.", "section": "Implementation map"}));
@@ -207,6 +218,7 @@ impl Mock {
                 "zoom_out": self.goldfish_value(Stage::ZoomOut, doc_path)?,
                 "readiness": self.goldfish_value(Stage::Readiness, doc_path)?,
                 "invariants": self.goldfish_value(Stage::Invariants, doc_path)?,
+                "codebase_details": self.goldfish_value(Stage::CodebaseDetails, doc_path)?,
             }),
         };
         let text = value.to_string();

@@ -75,7 +75,22 @@ pub fn argv(command: &str, feature: &str, args: &Value) -> Result<Vec<String>, S
             }
             v
         }
-        "goldfish" | "build" | "review" | "gate" => vec![command.into(), f],
+        "goldfish" => {
+            // a stepped review: one reviewer per job; `restart` drops the one in progress
+            let (step, restart) = (args["step"] == true, args["restart"] == true);
+            if restart && !step {
+                return Err("`restart` only applies to a stepped review".into());
+            }
+            let mut v = vec![command.into(), f];
+            if step {
+                v.push("--step".into());
+            }
+            if restart {
+                v.push("--restart".into());
+            }
+            v
+        }
+        "build" | "review" | "gate" => vec![command.into(), f],
         _ => return Err(format!("unknown command `{command}`")),
     })
 }
@@ -435,6 +450,11 @@ mod tests {
         assert_eq!(argv("elephant", "f", &json!({"text": " idea "})).unwrap(), ["elephant", "f", "--idea=idea"]);
         assert_eq!(argv("draft", "f", &json!({"sections": ["Technical plan"]})).unwrap(), ["draft", "f", "--section=Technical plan"]);
         assert_eq!(argv("gate", "f", &json!({})).unwrap(), ["gate", "f"]);
+        assert_eq!(argv("goldfish", "f", &json!({})).unwrap(), ["goldfish", "f"]);
+        assert_eq!(argv("goldfish", "f", &json!({"step": true})).unwrap(), ["goldfish", "f", "--step"]);
+        assert_eq!(argv("goldfish", "f", &json!({"step": true, "restart": true})).unwrap(), ["goldfish", "f", "--step", "--restart"]);
+        assert_eq!(argv("goldfish", "f", &json!({"step": "--restart"})).unwrap(), ["goldfish", "f"], "only `true` turns a flag on");
+        assert!(argv("goldfish", "f", &json!({"restart": true})).is_err());
         assert!(argv("draft", "f", &json!({"sections": ["Nope"]})).is_err());
         assert!(argv("say", "f", &json!({"text": "  "})).is_err());
         assert!(argv("say", "f", &json!({"text": "x".repeat(MAX_TEXT + 1)})).is_err());

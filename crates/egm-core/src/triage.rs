@@ -197,6 +197,7 @@ mod tests {
             skip_verify: false,
             caught_by: None,
             vote: None,
+            detail: String::new(),
         }
     }
 
