@@ -82,6 +82,7 @@ jobs:
           python3 tests/e2e/run_diagram_e2e.py $E $D
           python3 tests/e2e/run_falsealarm_e2e.py $E $D
           python3 tests/e2e/run_codebase_details_e2e.py $E $D   # opt-in upstream codebase-details stage
+          python3 tests/e2e/run_step_e2e.py $E $D   # goldfish --step and the reviewers' detail field
           python3 tests/e2e/run_reviewers_e2e.py $E $D
           python3 tests/e2e/run_vote_e2e.py $E $D
           pip install --break-system-packages -q coverage || true   # coverage of changed lines (optional)

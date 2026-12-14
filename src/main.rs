@@ -433,8 +433,17 @@ enum Cmd {
         no_verify: bool,
         /// Stop at the first NOT READY cheap evidence proves: egm-dsh's own checks
         /// (no model call), then readiness alone. READY still needs every stage.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "step")]
         fail_fast: bool,
+        /// One reviewer per call, big picture first (zoom-out, comprehension, critic,
+        /// readiness), so you can fix the doc between stages. Edit the doc and the stage
+        /// you last saw runs again; once every stage has been shown, one more call gives the
+        /// verdict from answers that all read the current doc.
+        #[arg(long, conflicts_with = "cross_family")]
+        step: bool,
+        /// With --step: drop the stepped review in progress and start again.
+        #[arg(long, requires = "step")]
+        restart: bool,
     },
     /// Implement a goldfish-approved doc, then run the acceptance checks.
     /// Build a goldfish-approved doc, phase by phase. Refused until every
@@ -921,11 +930,15 @@ fn run_cmd(mut p: Project, cmd: Cmd) -> anyhow::Result<()> {
                 Cmd::Estimate { feature, rounds, fail_fast, cross_family, no_verify } => commands::estimate(&p, &feature, rounds.max(1), fail_fast, cross_family, !no_verify),
                 Cmd::Decide { feature, id, option, other } => commands::decide(&p, &feature, id, option.as_deref(), other.as_deref()),
                 Cmd::Redraft { feature } => commands::redraft(&p, &feature),
-                Cmd::Goldfish { feature, cross_family, mode, no_verify, fail_fast } => {
+                Cmd::Goldfish { feature, cross_family, mode, no_verify, fail_fast, step, restart } => {
                     if let Some(m) = mode {
                         p.config.goldfish_mode = m;
                     }
-                    commands::goldfish(&p, &feature, cross_family, !no_verify, fail_fast).map(|_| ())
+                    if step {
+                        commands::goldfish_step(&p, &feature, !no_verify, restart).map(|_| ())
+                    } else {
+                        commands::goldfish(&p, &feature, cross_family, !no_verify, fail_fast).map(|_| ())
+                    }
                 }
                 Cmd::Build { feature, phase } => commands::build(&p, &feature, phase),
                 Cmd::Review { feature } => commands::review(&p, &feature).map(|_| ()),
