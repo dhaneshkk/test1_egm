@@ -95,6 +95,26 @@ egm-dsh goldfish rate-limit      # a fresh goldfish reads the new revision
 
 `egm-dsh loop rate-limit` runs those rounds for you and stops whenever it needs you. It never builds.
 
+**One reviewer at a time.** To read each reviewer's findings and fix the doc before the next one runs, step through the review:
+
+```sh
+egm-dsh goldfish rate-limit --step   # zoom-out: is this the simplest design?
+egm-dsh goldfish rate-limit --step   # comprehension: what a newcomer understood
+vim docs/designs/rate-limit.md       # fix what it found
+egm-dsh goldfish rate-limit --step   # comprehension again, on the new doc
+egm-dsh goldfish rate-limit --step   # critic, then readiness, …
+egm-dsh goldfish rate-limit --step   # every stage shown: the verdict
+```
+
+- **Each step shows one reviewer's findings, as a preview.** Quotes that aren't in the doc are marked, and nothing is decided yet.
+- **If you changed the doc, the stage you just saw runs again.** You see whether your fix worked before moving on.
+- **The verdict comes after the last stage, from one more call.** It first re-runs any stage that read an older version of the doc, so it is the same verdict a normal `goldfish` would give.
+- **Starting over and limits.** `--step --restart` starts over. Stepping isn't available in the economy preset or the fix lane, which review in one combined session.
+
+**Reviewer's reasoning.** Reviewers keep each finding short, but may explain it at more length. That explanation is printed under the finding with ↳, and passed to the elephant when you `escalate`. It never decides the verdict.
+
+**Checking claims about existing code.** `egm-dsh set-review --codebase-details` adds a reviewer that checks what the doc says about how today's code works against the files the doc links. It blocks only when the doc contradicts that code. It is off by default; `--no-codebase-details` turns it off again.
+
 ### 5. Freeze the acceptance tests (optional, recommended)
 
 ```sh
@@ -180,7 +200,7 @@ The usual path, with who does each step. Everything is on the feature's page unl
 |---|---|---|---|
 | 1 | Developer | **New feature** on the board: a name and the idea | `job.requested`; the elephant's questions appear in the Design chat |
 | 2 | Developer | Answers the elephant in the **Design chat**, then **Draft the design doc** | one job per answer; the doc lands in the checkout |
-| 3 | Developer | **Goldfish**: fresh reviewers test the doc; answers what they could not, redrafts the sections they name, runs Goldfish again until it is ready | `goldfish.verdict`; the phase moves to *ready* |
+| 3 | Developer | **Goldfish**: fresh reviewers test the doc; answers what they could not, redrafts the sections they name, runs Goldfish again until it is ready. Or **Step-by-step review**: one reviewer per click, fixing the doc in between, then the verdict | `goldfish.verdict` (one per round, stepped or not); the phase moves to *ready* |
 | 4 | Reviewer | Labels each goldfish alarm **Real** or **Noise** | `alarm.labelled`; this scores the goldfish (Metrics) |
 | 5 | Developer | **Build**, **Review**, **Gate** | `build.completed`, `review.completed`, `gate.verdict`; on GitHub or GitLab the branch is pushed, a pull or merge request opened, `egm/evidence-gate` set |
 | 6 | Reviewer or approver | Finds the feature in the **Review inbox**, comments, then **Approve** (or **Request changes** with a note) | `review.submitted`; the author is mailed |
@@ -222,17 +242,28 @@ The page you will use most. From top to bottom:
 ![The whole feature page](screenshots/28-feature-page-full.png)
 
 1. **Phase, doc path and doc hash.**
-2. **Design chat** (features started from the app): your messages and the elephant's replies, and a box to answer it. **Run**: Draft (tick sections to redraft only those), Goldfish, Build, Review and Gate. **Jobs**: this feature's last ten jobs. **Cost**: tokens and dollars by role and model.
+2. **Design chat** (features started from the app): your messages and the elephant's replies, and a box to answer it. **Run**: Draft (tick sections to redraft only those), Goldfish, Build, Review and Gate. **Step-by-step review**: the goldfish's stages in order, which have been shown, and a button for the next one (see [Run egm-dsh from the browser](#run-egm-dsh-from-the-browser)). **Jobs**: this feature's last ten jobs. **Cost**: tokens and dollars by role and model.
 
    ![Design chat](screenshots/21-design-chat.png)
 
    ![Run buttons, jobs and cost](screenshots/22-run-jobs-cost.png)
 
+   Partway through a stepped review, two stages have been shown and the button names the next one:
+
+   ![Step-by-step review in progress](screenshots/30-step-review.png)
+
 3. **Design doc** as it is in the checkout, and its **revisions** (git commits that changed it).
-4. **Goldfish reviews**: each round's verdict and how many alarms it kept.
-5. **Goldfish alarms**: one row per alarm, with **Real** and **Noise** buttons for reviewers and approvers. When the goldfish explained an alarm at more length, **Reviewer's reasoning** under it opens that explanation; it is there to help you label and fix, and it never decides the verdict. **Comments** follow, on the whole doc, a section or an alarm.
+4. **Goldfish reviews**: each round's verdict and how many alarms it kept. A round reviewed step by step says so after its verdict.
+5. **Goldfish alarms**: one row per alarm, with **Real** and **Noise** buttons for reviewers and approvers.
+   - **Kind and source:** under each alarm, its kind and which reviewer raised it, for example *blocking · from critic*, *from zoom-out* or *from codebase-details*.
+   - **Reviewer's reasoning:** when the goldfish explained an alarm at more length, this opens the explanation. It is there to help you label and fix the doc, and it never decides the verdict.
+   - **Comments** follow, on the whole doc, a section or an alarm.
 
    ![Alarm labels and comments](screenshots/15-labels-comments.png)
+
+   An alarm with its source and the reviewer's reasoning opened:
+
+   ![Reviewer's reasoning](screenshots/31-reviewer-reasoning.png)
 
 6. **Reviews** and the **Merge approval** panel: the four checks, who approved, and why you cannot approve if you cannot.
 
@@ -332,6 +363,13 @@ Developers drive a feature from the app instead of a terminal. Each button queue
 2. **Answer in the Design chat** on the feature page. Each answer is a job; the elephant's reply appears in the chat when it is done.
 3. **Draft the design doc.** With nothing ticked the elephant writes the whole doc; tick sections to redraft only those after the goldfish found a gap.
 4. **Goldfish, Build, Review, Gate** run the same steps as the command line, with the same rules. egm-dsh still decides whether a step may run: a build of a doc no goldfish has passed fails in its job, saying why.
+5. **Step-by-step review** (under Run) is `goldfish --step` from the browser:
+   - **The order:** the stages are listed big picture first: zoom-out, comprehension, critic, codebase-details if the project turned it on, readiness, then invariants if on. Shown stages are marked.
+   - **One stage per click:** **Review the first stage** (then **Review the next stage**) queues one reviewer. Its job page shows that reviewer's findings, with any reasoning under them, as a preview.
+   - **Fixing between steps:** fix the doc in the checkout, commit it, and click again. If the doc changed, the stage you just saw runs again on the new version instead of moving on.
+   - **The verdict:** once every stage has been shown, the button reads **Give the verdict**. That job re-runs any stage that read an older version, checks the alarms and decides exactly as **Goldfish** does. The round then appears under Goldfish reviews.
+   - **Start over** drops a stepped review in progress.
+   - **Economy preset:** a project on the economy preset reviews in one combined session, so it shows a note instead of the buttons.
 
 **Cost.** Every model call is recorded as `usage.recorded` with its role, model, token counts and price. The feature page shows the feature's tokens and cost by role. The Metrics page shows each feature's total and the project's tokens this month. With the offline mock agent the counts are estimates, and the page says so.
 
@@ -647,6 +685,7 @@ People's words enter the log only in `words.recorded` events, so retention can e
 | `.egm-dsh/config.json` | Agent, presets, roles, gate and review settings |
 | `.egm-dsh/features/<slug>.json` | Each feature's gate state, phase, frozen spec |
 | `.egm-dsh/reviews/<slug>-<n>.json` | Each goldfish review round |
+| `.egm-dsh/steps/<slug>.json` | A stepped goldfish review in progress (`goldfish --step`) |
 | `.egm-dsh/evidence/<slug>.json` | The last evidence gate record |
 | `.egm-dsh/events.jsonl`, `usage.jsonl`, `ledger.jsonl` | Command timings, token usage, decisions |
 | `docs/designs/<slug>.md` | The design docs |

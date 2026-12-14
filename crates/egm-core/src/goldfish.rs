@@ -850,6 +850,23 @@ fn finish(who: &Reviewers, doc: &Doc, root: &Path, texts: &[Option<String>; 6], 
 /// upstream EGM's interactive review (zoom-out, comprehension, critic, then readiness).
 pub const STEP_ORDER: [Stage; 6] = [Stage::ZoomOut, Stage::Comprehension, Stage::Critic, Stage::CodebaseDetails, Stage::Readiness, Stage::Invariants];
 
+/// A stage's name as people read it (and as it serializes).
+pub fn stage_name(s: Stage) -> &'static str {
+    match s {
+        Stage::Comprehension => "comprehension",
+        Stage::Critic => "critic",
+        Stage::ZoomOut => "zoom-out",
+        Stage::Readiness => "readiness",
+        Stage::Invariants => "invariants",
+        Stage::CodebaseDetails => "codebase-details",
+    }
+}
+
+/// The stages a stepped review runs, in order, given the stages that are off.
+pub fn step_order(off: &[Stage]) -> Vec<Stage> {
+    STEP_ORDER.iter().copied().filter(|s| !off.contains(s)).collect()
+}
+
 /// One stage's answer in a stepped review, and the revision of the doc and its linked
 /// files it was given.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1017,7 +1034,7 @@ fn step_preview(doc: &Doc, root: &Path, a: &StepAnswer) -> Review {
 /// One step of `goldfish --step` (see `step_plan`). Combined mode and a cross-family
 /// critic are refused by the caller.
 pub fn review_step(who: &Reviewers, doc: &Doc, root: &Path, st: &mut StepState) -> StepOutcome {
-    let order: Vec<Stage> = STEP_ORDER.iter().copied().filter(|s| !who.off.contains(s)).collect();
+    let order = step_order(&who.off);
     let rev = revision(doc, root);
     let (_, _, pre) = precheck(doc, who.limits, who.verification, &who.diagrams);
     let plan = step_plan(&order, st, &rev, !pre.is_empty());
@@ -1178,6 +1195,14 @@ mod tests {
 
     fn ans(stage: Stage, rev: &str, ok: bool) -> StepAnswer {
         StepAnswer { stage, revision: rev.into(), text: ok.then(|| "{}".into()), extra: vec![] }
+    }
+
+    #[test]
+    fn stage_names_are_the_serialized_names() {
+        for s in STAGES {
+            assert_eq!(serde_json::to_value(s).unwrap(), stage_name(s), "{s:?}");
+        }
+        assert_eq!(step_order(&[Stage::Invariants, Stage::CodebaseDetails]), vec![Stage::ZoomOut, Stage::Comprehension, Stage::Critic, Stage::Readiness]);
     }
 
     #[test]

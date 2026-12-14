@@ -186,7 +186,8 @@ impl Mock {
                 let mut q = Vec::new();
                 if gap {
                     q.push(json!({"question": "The plan changes the stored note format. What happens to notes saved before this change, which have no such field?",
-                        "section": "Technical plan", "search_terms": old_data_terms}));
+                        "section": "Technical plan", "search_terms": old_data_terms,
+                        "detail": "notes.json already holds notes written by the current code, and the plan reads `tags` from every note. If an old note has no `tags` key, `list --tag` either crashes on it or silently skips it, and I cannot tell which the doc intends. A migration, a default, or a rewrite on load would each settle it."}));
                 }
                 if map_empty {
                     q.push(json!({"question": "Which files change? The Implementation map lists none.", "section": "Implementation map"}));

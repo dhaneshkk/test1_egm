@@ -447,7 +447,7 @@ fn goldfish_with(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: 
     match &step_state {
         None => ceiling_check(p, slug, &estimate::goldfish_round(&settings), &doc, "this goldfish round")?,
         Some(st) => {
-            let order: Vec<goldfish::Stage> = goldfish::STEP_ORDER.iter().copied().filter(|s| !p.config.off_stages().contains(s)).collect();
+            let order = goldfish::step_order(&p.config.off_stages());
             let plan = goldfish::step_plan(&order, st, &goldfish::revision(&doc, &p.root), settings.precheck_alarms > 0);
             ceiling_check(p, slug, &step_sessions(&plan, p.config.readiness_votes, settings.verify), &doc, "this goldfish step")?;
         }
@@ -519,7 +519,7 @@ fn goldfish_with(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: 
         }
         Some(st) => {
             let before = st.calls.len();
-            let order: Vec<goldfish::Stage> = goldfish::STEP_ORDER.iter().copied().filter(|s| !who.off.contains(s)).collect();
+            let order = goldfish::step_order(&who.off);
             let outcome = goldfish::review_step(&who, &doc, &p.root, st);
             // Each step's sessions count when they run; the final review lists them all.
             let new: Vec<goldfish::Call> = match &outcome {
@@ -538,7 +538,7 @@ fn goldfish_with(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: 
                 }
                 goldfish::StepOutcome::Shown { stage, rerun, preview, next } => {
                     let (stage, rerun, next) = (*stage, *rerun, *next);
-                    let name = format!("{stage:?}").to_lowercase().replace("zoomout", "zoom-out").replace("codebasedetails", "codebase-details");
+                    let name = goldfish::stage_name(stage);
                     if rerun {
                         ui::goldfish(&format!("step {} of {}: {name}, again — the doc or a linked file changed since you saw it", pos(stage), order.len()));
                     } else {
@@ -556,7 +556,7 @@ fn goldfish_with(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: 
                     match next {
                         Some(n) => ui::egm(&format!(
                             "next: `egm-dsh goldfish {slug} --step` runs {} ({} of {}). Edit the doc first if you like: this stage then runs again on the new doc",
-                            format!("{n:?}").to_lowercase().replace("zoomout", "zoom-out").replace("codebasedetails", "codebase-details"),
+                            goldfish::stage_name(n),
                             pos(n),
                             order.len()
                         )),

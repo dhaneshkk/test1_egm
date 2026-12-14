@@ -37,6 +37,8 @@ pub struct AlarmRow {
     pub text: String,
     pub kind: String,
     pub kept: bool,
+    /// Which stage raised it (`critic`, `zoom-out`, `codebase-details`, `egm`, …).
+    pub source: String,
     /// The goldfish's longer explanation, if it gave one; shown, never used to decide.
     pub detail: String,
 }
@@ -57,6 +59,7 @@ pub fn alarms(reviews: &[(u32, Value)]) -> Vec<AlarmRow> {
                 text: a["text"].as_str().unwrap_or("").to_string(),
                 kind,
                 kept: a["status"].as_str().is_some_and(|s| s != "dropped"),
+                source: a["source"].as_str().unwrap_or("").to_string(),
                 detail: a["detail"].as_str().unwrap_or("").trim().to_string(),
             });
         }
@@ -256,10 +259,10 @@ pub async fn collab_panel(cx: &Cx, p: &str, slug: &str) -> Result<impl View> {
             <p class="muted">"Label each alarm: was it a real gap in the doc, or noise? Your labels score the goldfish (Metrics)."</p>
             <table id="alarm-table">
                 <tr><th>"Round"</th><th>"Alarm"</th><th>"Goldfish"</th><th>"Label"</th></tr>
-                for AlarmRow { round: n, id, text, kind, kept, detail } in &alarm_rows {
+                for AlarmRow { round: n, id, text, kind, kept, source, detail } in &alarm_rows {
                     <tr data-alarm=(format!("{n}:{id}"))>
                         <td>(*n)</td>
-                        <td>(text)<div class="muted">(kind)</div>
+                        <td>(text)<div class="muted">(kind)(if source.is_empty() { String::new() } else { format!(" · from {source}") })</div>
                             if !detail.is_empty() {
                                 <details class="detail"><summary>"Reviewer's reasoning"</summary><p>(detail)</p></details>
                             }

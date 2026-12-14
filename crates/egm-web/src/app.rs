@@ -345,7 +345,7 @@ async fn board(cx: &Cx) -> Result<impl View> {
 }
 
 fn verdict_class(v: &str) -> &'static str {
-    if v == "ready" || v == "true" { "ok" } else { "bad" }
+    if v == "ready" || v == "true" || v.starts_with("ready (") { "ok" } else { "bad" }
 }
 
 #[page("/p/{project}/f/{feature}")]
@@ -364,7 +364,8 @@ async fn feature_page(cx: &Cx) -> Result<impl View> {
         .iter()
         .map(|(n, r)| {
             let alarms = r["alarms"].as_array().map(|a| a.iter().filter(|x| x["kind"] != "note" && x["status"] != "dropped").count()).unwrap_or(0);
-            (*n, r["verdict"].as_str().unwrap_or("?").to_string(), alarms, r["tokens"].as_u64().unwrap_or(0))
+            let verdict = r["verdict"].as_str().unwrap_or("?").to_string();
+            (*n, if r["stepped"] == true { format!("{verdict} (step by step)") } else { verdict }, alarms, r["tokens"].as_u64().unwrap_or(0))
         })
         .collect();
     let checks: Vec<(String, bool, String)> = evidence
