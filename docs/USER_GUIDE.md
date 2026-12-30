@@ -165,7 +165,7 @@ egm-dsh log-time rate-limit 15 --what "read the pull request"
 egm-dsh ci-template > .github/workflows/egm-gate.yml
 ```
 
-- **Run the code review first.** The gate fails until `egm-dsh review` finds nothing blocking or major. The findings are saved in `.egm-dsh/reviews/<feature>-code.json`. Fix a small one with `egm-dsh fix`, or change the design doc and rebuild, then review again.
+- **Run the code review first.** The gate fails until `egm-dsh review` finds nothing blocking or major. The findings are saved in `.egm-dsh/code-reviews/<feature>.json`. Fix a small one with `egm-dsh fix`, or change the design doc and rebuild, then review again.
 - **Set a coverage command** (`egm-dsh set-gate --coverage-cmd "…"`). Without one, no change is rated low risk, because nobody knows which lines the tests ran.
 - **Compiled languages other than Rust and Go** need `egm-dsh set-gate --mutant-build-cmd "…"`, so a seeded bug the compiler rejects isn't credited to your tests.
 - **In CI, `--base` judges the pull request by the target branch's rules.** The template passes it. Print the workflow again if yours is older.

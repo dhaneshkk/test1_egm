@@ -904,7 +904,7 @@ R -> R : two questions: is the evidence adequate, are the gaps acceptable
 ```
 
 **`egm-dsh gate [F…] [--all]`** checks every built feature and exits 1 if any check fails. It needs no model and no API key, so CI can run it.
-- the last code review (`review`, or the fix lane's diff review) found nothing blocking or major. Its findings are saved in `.egm-dsh/reviews/<feature>-code.json`, and a later review that finds a serious problem takes the pass back;
+- the last code review (`review`, or the fix lane's diff review) found nothing blocking or major. Its findings are saved in `.egm-dsh/code-reviews/<feature>.json`, and a later review that finds a serious problem takes the pass back;
 - the design doc is the revision that was built;
 - nothing drifted;
 - the frozen tests and Lean statements are untouched, and git shows they were committed before the code (design commit, then build commit, with no test change between);

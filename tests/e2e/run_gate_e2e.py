@@ -167,7 +167,7 @@ def main():
         # D8: a blocking code review
         out["d8-fix"] = blocked.egm("fix", "gap-ids", fx.PROBLEM, "--files", "jot/cli.py", "--check", fx.CHECK)
         out["d8"] = blocked.egm("gate", "gap-ids", "--no-mutation")
-        found = blocked.proj / ".egm-dsh" / "reviews" / "gap-ids-code.json"
+        found = blocked.proj / ".egm-dsh" / "code-reviews" / "gap-ids.json"
         findings8 = json.loads(found.read_text())["findings"] if found.exists() else []
         # D9: a branch that sets its own bar
         own.git("add", "-A")

@@ -1185,7 +1185,8 @@ struct MeanReview {
     findings: Vec<MeanFinding>,
 }
 
-/// The last code review of a feature, kept so its findings outlive the terminal.
+/// The last code review of a feature, kept so its findings outlive the terminal. Apart
+/// from `reviews/`, whose files are all goldfish reports.
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
 struct CodeReview {
@@ -1194,12 +1195,14 @@ struct CodeReview {
 }
 
 fn code_review_path(p: &Project, slug: &str) -> std::path::PathBuf {
-    Project::egm_dir(&p.root).join("reviews").join(format!("{slug}-code.json"))
+    Project::egm_dir(&p.root).join("code-reviews").join(format!("{slug}.json"))
 }
 
 fn save_code_review(p: &Project, slug: &str, doc: &Doc, reviewer: String, findings: &[MeanFinding]) -> anyhow::Result<()> {
     let r = json!({"doc_hash": doc.hash(), "reviewer": reviewer, "ts": now_secs(), "findings": findings});
-    std::fs::write(code_review_path(p, slug), serde_json::to_string_pretty(&r)? + "\n")?;
+    let path = code_review_path(p, slug);
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(path, serde_json::to_string_pretty(&r)? + "\n")?;
     Ok(())
 }
 
@@ -2565,7 +2568,7 @@ mod evidence_tests {
         let finding = |severity: &str| MeanFinding { severity: severity.into(), file: "a.py".into(), issue: "wrong".into() };
         save_code_review(&p, "x", &doc, "r".into(), &[finding("blocking"), finding("minor"), finding("Critical")]).unwrap();
         let (ok, why) = code_review_check(&p, &f, &doc);
-        assert!(!ok && why.contains("found 2 blocking or major") && why.contains("x-code.json"), "{why}");
+        assert!(!ok && why.contains("found 2 blocking or major") && why.contains("code-reviews/x.json"), "{why}");
         // findings about an earlier doc say nothing about this build
         let other = Doc { path: doc.path.clone(), text: "# X, changed\n".into() };
         assert!(code_review_check(&p, &f, &other).1.contains("no code review"));

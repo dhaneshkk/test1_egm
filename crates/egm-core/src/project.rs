@@ -4,6 +4,7 @@
 //! .egm-dsh/config.json            agents, per-role models, prices, commands
 //! .egm-dsh/features/<slug>.json   per-feature gate, sessions, build fingerprints
 //! .egm-dsh/reviews/<slug>-N.json  full goldfish reports
+//! .egm-dsh/code-reviews/<slug>.json  findings of the last code review
 //! .egm-dsh/ledger.jsonl           one line per goldfish verdict (for metrics)
 //! .egm-dsh/usage.jsonl            one line per agent turn: role, model, tokens (for `egm-dsh usage`)
 //! .egm-dsh/dsh/<role>.patch.yml   DeepSeek Harness overlay per role (model, effort, tools)
