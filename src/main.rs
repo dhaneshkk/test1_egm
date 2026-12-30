@@ -346,6 +346,10 @@ enum Cmd {
         /// Skip seeding bugs (faster; the mutation check is left out).
         #[arg(long)]
         no_mutation: bool,
+        /// Judge by the gate rules on this branch or commit (e.g. `origin/main`), not by the
+        /// ones the working tree carries. For CI: a pull request must not set its own bar.
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
     },
     /// Seed small bugs in the lines a build changed and count how many the frozen tests catch.
     Mutate { feature: String },
@@ -357,9 +361,19 @@ enum Cmd {
         out: Option<std::path::PathBuf>,
         #[arg(long)]
         no_mutation: bool,
+        /// Judge by the gate rules on this branch or commit (e.g. `origin/main`), not by the
+        /// ones the working tree carries. For CI: a pull request must not set its own bar.
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
     },
     /// Risk tier of a built feature and who should review it.
-    Risk { feature: String },
+    Risk {
+        feature: String,
+        /// Judge by the gate rules on this branch or commit (e.g. `origin/main`), not by the
+        /// ones the working tree carries. For CI: a pull request must not set its own bar.
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+    },
     /// Record minutes spent on a feature outside egm-dsh (reading its pull request, a design meeting).
     LogTime {
         feature: String,
@@ -381,6 +395,11 @@ enum Cmd {
         /// times the unmutated checks' time when that is longer. A timeout is never counted as caught.
         #[arg(long)]
         mutant_timeout: Option<u64>,
+        /// The build that must succeed before a failing check counts as catching a seeded bug;
+        /// quote it as one argument. Worked out for Rust and Go; `none` when there is no build
+        /// step; empty to go back to working it out.
+        #[arg(long)]
+        mutant_build_cmd: Option<String>,
         /// Command that runs the tests with coverage and writes an lcov file; quote it as one argument.
         #[arg(long)]
         coverage_cmd: Option<String>,
@@ -744,8 +763,9 @@ fn run_cmd(mut p: Project, cmd: Cmd) -> anyhow::Result<()> {
                     ui::egm(&commands::reviewers_line(&p));
                     Ok(())
                 }
-                Cmd::Gate { features, all, no_mutation } => {
-                    if !gate::gate(&p, &features, all, !no_mutation)? {
+                Cmd::Gate { features, all, no_mutation, base } => {
+                    let base = base.map(|b| gate::use_base_rules(&mut p, &b)).transpose()?;
+                    if !gate::gate(&p, &features, all, !no_mutation, base.as_ref())? {
                         std::process::exit(1);
                     }
                     Ok(())
@@ -756,19 +776,23 @@ fn run_cmd(mut p: Project, cmd: Cmd) -> anyhow::Result<()> {
                     }
                     Ok(())
                 }
-                Cmd::Evidence { feature, out, no_mutation } => {
-                    if !gate::evidence_cmd(&p, &feature, out.as_deref(), !no_mutation)? {
+                Cmd::Evidence { feature, out, no_mutation, base } => {
+                    let base = base.map(|b| gate::use_base_rules(&mut p, &b)).transpose()?;
+                    if !gate::evidence_cmd(&p, &feature, out.as_deref(), !no_mutation, base.as_ref())? {
                         std::process::exit(1);
                     }
                     Ok(())
                 }
-                Cmd::Risk { feature } => gate::risk_cmd(&p, &feature),
+                Cmd::Risk { feature, base } => {
+                    let base = base.map(|b| gate::use_base_rules(&mut p, &b)).transpose()?;
+                    gate::risk_cmd(&p, &feature, base.as_ref())
+                }
                 Cmd::LogTime { feature, minutes, what } => gate::log_time(&p, &feature, minutes, &what),
                 Cmd::CiTemplate => {
                     ui::out(gate::ci_template().trim_end_matches('\n').to_string());
                     Ok(())
                 }
-                Cmd::SetGate { mutation_min, mutants, mutant_timeout, coverage_cmd, coverage_file, risk_path } => {
+                Cmd::SetGate { mutation_min, mutants, mutant_timeout, mutant_build_cmd, coverage_cmd, coverage_file, risk_path } => {
                     if let Some(m) = mutation_min {
                         anyhow::ensure!(m <= 100, "--mutation-min is a percentage");
                         p.config.gate.mutation_min = m;
@@ -779,6 +803,13 @@ fn run_cmd(mut p: Project, cmd: Cmd) -> anyhow::Result<()> {
                     if let Some(t) = mutant_timeout {
                         anyhow::ensure!(t > 0, "--mutant-timeout is in seconds and must be positive");
                         p.config.gate.mutant_timeout_secs = t;
+                    }
+                    if let Some(c) = mutant_build_cmd {
+                        p.config.gate.mutant_build_cmd = match c.trim() {
+                            "" => vec![],
+                            "none" => vec!["none".into()],
+                            _ => vec!["sh".into(), "-c".into(), c],
+                        };
                     }
                     if let Some(c) = coverage_cmd {
                         p.config.gate.coverage_cmd = if c.trim().is_empty() { vec![] } else { vec!["sh".into(), "-c".into(), c] };
