@@ -41,8 +41,12 @@ pub struct GateSettings {
     pub mutation_min: u32,
     /// At most this many seeded bugs per feature (spread over the change).
     pub mutants: usize,
-    /// A test run longer than this with a seeded bug counts as caught.
+    /// A test run longer than this with a seeded bug is a timeout: not judged, never a catch.
     pub mutant_timeout_secs: u64,
+    /// The build that must succeed before a failing check counts as a catch. Empty: worked
+    /// out for Rust and Go; `none`: the checks have no build step.
+    #[serde(default)]
+    pub mutant_build_cmd: Vec<String>,
     /// A command that runs the tests with coverage and writes an lcov file.
     pub coverage_cmd: Vec<String>,
     /// That lcov file, relative to the project.
@@ -53,7 +57,7 @@ pub struct GateSettings {
 
 impl Default for GateSettings {
     fn default() -> Self {
-        GateSettings { mutation_min: 60, mutants: 30, mutant_timeout_secs: 60, coverage_cmd: vec![], coverage_file: "lcov.info".into(), risk_paths: vec![] }
+        GateSettings { mutation_min: 60, mutants: 30, mutant_timeout_secs: 60, mutant_build_cmd: vec![], coverage_cmd: vec![], coverage_file: "lcov.info".into(), risk_paths: vec![] }
     }
 }
 

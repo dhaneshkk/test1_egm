@@ -6,13 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::bail;
+use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 
 use crate::doc::Doc;
-use crate::evidence::{self, Coverage, Event, GateCheck, MutationResult, Tier};
+use crate::evidence::{self, Coverage, Event, GateCheck, MutationResult, RunEnd, Tier};
 use crate::phase::Phase;
-use crate::project::{Feature, Project};
+use crate::project::{Config, Feature, Project};
 use crate::spec::{self, Check};
 use crate::ui;
 
@@ -86,9 +86,77 @@ fn frozen_tests(f: &Feature) -> BTreeSet<String> {
     f.spec.as_ref().map(|s| s.test_files.keys().cloned().collect()).unwrap_or_default()
 }
 
-/// ", N timed out (not counted)" when any seeded bug ran past the timeout.
-fn timeouts_note(m: &MutationResult) -> String {
-    if m.timed_out > 0 { format!(", {} timed out (not counted)", m.timed_out) } else { String::new() }
+/// ", 2 did not build, 1 timed out (not counted)" when some seeded bugs were not judged.
+fn unjudged_note(m: &MutationResult) -> String {
+    let parts: Vec<String> = [(m.not_built, "did not build"), (m.timed_out, "timed out"), (m.not_run, "could not run")]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+    if parts.is_empty() { String::new() } else { format!(", {} (not counted)", parts.join(", ")) }
+}
+
+/// "all 5 seeded bugs did not build, …": why no score exists although bugs were seeded.
+fn none_judged(m: &MutationResult) -> String {
+    format!("none of the {} seeded bugs could be judged{}", m.tried, unjudged_note(m))
+}
+
+/// The gate rules of the branch a change is to be merged into (`--base REF`).
+#[derive(Clone, Debug, Default)]
+pub struct BaseRules {
+    /// Settings this branch changes, e.g. `gate.mutation_min: 60 → 0`.
+    pub changes: Vec<String>,
+}
+
+/// Settings that decide what the gate accepts. A branch may propose new ones, but it is
+/// judged by those of its base.
+const RULES: [&str; 6] = ["gate", "acceptance_cmd", "check_cmd", "lean_cmd", "safety", "fix"];
+
+fn rule_changes(old: &Config, new: &Config) -> anyhow::Result<Vec<String>> {
+    let (old, new) = (serde_json::to_value(old)?, serde_json::to_value(new)?);
+    let mut out = Vec::new();
+    for key in RULES {
+        match (&old[key], &new[key]) {
+            (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
+                for k in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
+                    if a.get(k) != b.get(k) {
+                        let show = |v: Option<&serde_json::Value>| v.map(|v| v.to_string()).unwrap_or_else(|| "unset".into());
+                        out.push(format!("`{key}.{k}`: {} → {}", show(a.get(k)), show(b.get(k))));
+                    }
+                }
+            }
+            (a, b) if a != b => out.push(format!("`{key}`: {a} → {b}")),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Judge `p` by the rules on `reference`, not by those the branch itself carries: in CI the
+/// branch is what is being judged. An unknown ref or an unreadable config is an error, so a
+/// misconfigured job fails instead of trusting the branch.
+pub fn use_base_rules(p: &mut Project, reference: &str) -> anyhow::Result<BaseRules> {
+    let config = ".egm-dsh/config.json";
+    let base = crate::vcs::resolve(&p.root, reference)
+        .with_context(|| format!("--base {reference}: no such commit here (in CI, check out with `fetch-depth: 0`)"))?;
+    let read = |commit: &str| -> anyhow::Result<Option<Config>> {
+        crate::vcs::file_at(&p.root, commit, config)?
+            .map(|t| serde_json::from_str(&t).with_context(|| format!("{config} at {reference} is not valid")))
+            .transpose()
+    };
+    let Some(rules) = read(&base)? else {
+        ui::warn(&format!("{reference} has no {config}: this branch brings the gate's rules with it, so they are used and the change is high risk"));
+        return Ok(BaseRules { changes: vec![format!("{reference} has no `{config}`, so this branch sets every rule")] });
+    };
+    // what the branch itself changed, not what its base changed meanwhile
+    let fork = crate::vcs::merge_base(&p.root, &base, "HEAD").map(|c| read(&c)).transpose()?.flatten();
+    let changes = rule_changes(fork.as_ref().unwrap_or(&rules), &p.config)?;
+    p.config = rules;
+    ui::egm(&format!("gate rules: from {reference}"));
+    for c in &changes {
+        ui::warn(&format!("this branch changes {c}; {reference}'s value is used"));
+    }
+    Ok(BaseRules { changes })
 }
 
 /// The commands whose failure kills a mutant: each frozen test, then acceptance.
@@ -119,30 +187,47 @@ pub fn mutation(p: &Project, f: &Feature, changed: &BTreeMap<String, BTreeSet<us
     if cmds.is_empty() || mutants.is_empty() {
         return Ok(r);
     }
+    let touched: Vec<String> = mutants.iter().map(|m| m.file.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    let build = match evidence::build_commands(&p.config.gate.mutant_build_cmd, &cmds, &touched, &p.root) {
+        Ok(b) => b,
+        Err(why) => {
+            r.problem = Some(why);
+            return Ok(r);
+        }
+    };
+    let build_fails = || format!("the build (`{}`) fails with no seeded bug: correct it with `egm-dsh set-gate --mutant-build-cmd`", build.iter().map(|b| b.join(" ")).collect::<Vec<_>>().join("`, `"));
     let configured = Duration::from_secs(p.config.gate.mutant_timeout_secs);
     let cache = crate::safety::mutant_cache_dir(&p.root);
     // Warm the shared build cache first, with a generous limit: a cold build is not a hang.
     let warm = configured.max(Duration::from_secs(60)) * 10;
-    match evidence::passes_in_copy(&p.config.safety, &p.root, &[], &cmds, warm, Some(&cache))? {
-        Ok(true) => {}
-        Ok(false) => {
+    match evidence::judge_in_copy(&p.config.safety, &p.root, &[], &build, &cmds, warm, Some(&cache))? {
+        RunEnd::Passed => {}
+        RunEnd::NotBuilt => {
+            r.problem = Some(build_fails());
+            return Ok(r);
+        }
+        RunEnd::CouldNotRun(why) => {
+            r.problem = Some(format!("a check could not run: {why}"));
+            return Ok(r);
+        }
+        RunEnd::Failed => {
             r.problem = Some("the frozen tests or the acceptance command fail with no seeded bug, so no seeded bug can be judged".into());
             return Ok(r);
         }
-        Err(()) => {
+        RunEnd::TimedOut => {
             r.problem = Some(format!("the unmutated checks did not finish in {} s, even allowing for a cold build", warm.as_secs()));
             return Ok(r);
         }
     }
     // Then time the unmutated checks with the warm cache: the baseline for the timeout.
     let start = Instant::now();
-    match evidence::passes_in_copy(&p.config.safety, &p.root, &[], &cmds, configured, Some(&cache))? {
-        Ok(true) => r.baseline_secs = Some(start.elapsed().as_secs_f64()),
-        Ok(false) => {
+    match evidence::judge_in_copy(&p.config.safety, &p.root, &[], &build, &cmds, configured, Some(&cache))? {
+        RunEnd::Passed => r.baseline_secs = Some(start.elapsed().as_secs_f64()),
+        RunEnd::NotBuilt | RunEnd::Failed | RunEnd::CouldNotRun(_) => {
             r.problem = Some("the frozen tests or the acceptance command fail on a second run with no seeded bug (flaky checks?), so no seeded bug can be judged".into());
             return Ok(r);
         }
-        Err(()) => {
+        RunEnd::TimedOut => {
             r.problem = Some(format!(
                 "the unmutated checks take longer than the seeded-bug timeout ({} s) even with a warm build cache: raise it with `egm-dsh set-gate --mutant-timeout SECS`, or make the acceptance command faster",
                 configured.as_secs()
@@ -156,19 +241,23 @@ pub fn mutation(p: &Project, f: &Feature, changed: &BTreeMap<String, BTreeSet<us
     }
     for (k, m) in mutants.iter().enumerate() {
         let text = evidence::apply(&files[&m.file], m);
-        let verdict = evidence::passes_in_copy(&p.config.safety, &p.root, &[(m.file.clone(), text)], &cmds, timeout, Some(&cache))?;
+        let verdict = evidence::judge_in_copy(&p.config.safety, &p.root, &[(m.file.clone(), text)], &build, &cmds, timeout, Some(&cache))?;
         r.tried += 1;
-        match verdict {
-            Ok(true) => r.survivors.push(m.clone()),
-            Ok(false) => r.killed += 1,
-            // a timeout is not a catch: it is reported apart and left out of the score
-            Err(()) => r.timed_out += 1,
+        // only a check that ran and failed is a catch; the rest are reported apart, out of the score
+        match &verdict {
+            RunEnd::Passed => r.survivors.push(m.clone()),
+            RunEnd::Failed => r.killed += 1,
+            RunEnd::TimedOut => r.timed_out += 1,
+            RunEnd::NotBuilt => r.not_built += 1,
+            RunEnd::CouldNotRun(_) => r.not_run += 1,
         }
         if verbose {
-            let mark = match verdict {
-                Ok(true) => "survived",
-                Ok(false) => "caught",
-                Err(()) => "timed out (not counted)",
+            let mark = match &verdict {
+                RunEnd::Passed => "survived".to_string(),
+                RunEnd::Failed => "caught".into(),
+                RunEnd::TimedOut => "timed out (not counted)".into(),
+                RunEnd::NotBuilt => "did not build (not counted)".into(),
+                RunEnd::CouldNotRun(why) => format!("could not run (not counted): {why}"),
             };
             ui::egm(&format!("seeded bug {}/{}: {}:{} {} — {mark}", k + 1, mutants.len(), m.file, m.line, m.op));
         }
@@ -177,7 +266,7 @@ pub fn mutation(p: &Project, f: &Feature, changed: &BTreeMap<String, BTreeSet<us
 }
 
 /// Every evidence check for one built feature.
-pub fn check(p: &Project, slug: &str, with_mutation: bool, verbose: bool) -> anyhow::Result<Record> {
+pub fn check(p: &Project, slug: &str, with_mutation: bool, verbose: bool, base: Option<&BaseRules>) -> anyhow::Result<Record> {
     let mut f = p.load_feature(slug)?;
     let doc = p.sync(&mut f)?;
     let frozen = frozen_tests(&f);
@@ -187,6 +276,8 @@ pub fn check(p: &Project, slug: &str, with_mutation: bool, verbose: bool) -> any
 
     let built = matches!(f.gate.phase, Phase::Built | Phase::Hardened);
     add("built", built, format!("phase: {:?}", f.gate.phase).to_lowercase());
+    let (reviewed, review_detail) = crate::commands::code_review_check(p, &f, &doc);
+    add("code review passed", reviewed, review_detail);
     let same_doc = f.built_doc_hash == Some(doc.hash());
     add("design unchanged since the build", same_doc, if same_doc { "the doc is the revision that was built".into() } else { "the doc changed after the build; run the goldfish and build again".into() });
 
@@ -316,11 +407,11 @@ pub fn check(p: &Project, slug: &str, with_mutation: bool, verbose: bool) -> any
         let detail = match (&m.problem, m.score()) {
             (Some(why), _) => why.clone(),
             (None, None) if m.available == 0 => "no mutable lines in the change".to_string(),
-            (None, None) if m.timed_out > 0 => format!("all {} seeded bugs timed out, so none could be judged", m.timed_out),
+            (None, None) if m.tried > 0 => none_judged(&m),
             (None, None) => "no tests to run against the seeded bugs".to_string(),
             (None, Some(s)) => format!("caught {}/{} seeded bugs ({:.0}%; minimum {min}%){}{}", m.killed, m.judged(), s * 100.0,
                 if m.available > m.tried { format!(", sampled from {}", m.available) } else { String::new() },
-                timeouts_note(&m)),
+                unjudged_note(&m)),
         };
         // a change with nothing to mutate (only data or docs) is not a failure
         let ok = ok || (m.available == 0 && built);
@@ -370,6 +461,10 @@ pub fn check(p: &Project, slug: &str, with_mutation: bool, verbose: bool) -> any
         lines_changed,
         protected,
         manifests,
+        coverage_measured: rec.coverage.is_some() || changed.is_empty(),
+        unmeasured_files: rec.coverage.as_ref().map(|c| c.unmeasured.clone()).unwrap_or_default(),
+        rule_changes: base.map(|b| b.changes.clone()).unwrap_or_default(),
+        bugs_judged: rec.mutation.as_ref().map(|m| m.judged()).unwrap_or(0),
         uncovered_lines: rec.coverage.as_ref().map(|c| c.uncovered.values().map(Vec::len).sum()).unwrap_or(0),
         survivors: rec.mutation.as_ref().map(|m| m.survivors.len()).unwrap_or(0),
         gate_ok: rec.passed,
@@ -469,7 +564,7 @@ fn print_checks(rec: &Record) {
 
 /// `egm-dsh gate [FEATURE…] [--all] [--no-mutation]`: exit 1 unless every
 /// feature's evidence holds. Needs no model and no API key: CI can run it.
-pub fn gate(p: &Project, slugs: &[String], all: bool, with_mutation: bool) -> anyhow::Result<bool> {
+pub fn gate(p: &Project, slugs: &[String], all: bool, with_mutation: bool, base: Option<&BaseRules>) -> anyhow::Result<bool> {
     let list: Vec<String> = if all || slugs.is_empty() {
         p.features()?.into_iter().filter(|f| matches!(f.gate.phase, Phase::Built | Phase::Hardened)).map(|f| f.slug).collect()
     } else {
@@ -481,12 +576,12 @@ pub fn gate(p: &Project, slugs: &[String], all: bool, with_mutation: bool) -> an
     let mut ok = true;
     for slug in &list {
         ui::egm(&format!("evidence gate: {slug}"));
-        let rec = check(p, slug, with_mutation, false)?;
+        let rec = check(p, slug, with_mutation, false, base)?;
         crate::events::emit("gate.verdict", slug, serde_json::json!({
             "pass": rec.passed,
             "doc_hash": rec.doc_hash.to_string(),
             "checks": rec.checks.iter().map(|c| serde_json::json!({"name": c.name, "ok": c.ok})).collect::<Vec<_>>(),
-            "mutation": rec.mutation.as_ref().map(|m| serde_json::json!({"killed": m.killed, "tried": m.tried, "timed_out": m.timed_out})),
+            "mutation": rec.mutation.as_ref().map(|m| serde_json::json!({"killed": m.killed, "tried": m.tried, "timed_out": m.timed_out, "not_built": m.not_built, "not_run": m.not_run})),
             "tier": rec.tier,
         }));
         print_checks(&rec);
@@ -527,8 +622,8 @@ pub fn mutate(p: &Project, slug: &str) -> anyhow::Result<bool> {
         return Ok(false);
     }
     match m.score() {
-        None if m.timed_out > 0 => {
-            ui::warn(&format!("all {} seeded bugs timed out, so none could be judged", m.timed_out));
+        None if m.tried > 0 => {
+            ui::warn(&none_judged(&m));
             Ok(false)
         }
         None => {
@@ -537,7 +632,7 @@ pub fn mutate(p: &Project, slug: &str) -> anyhow::Result<bool> {
         }
         Some(s) => {
             let ok = m.passes(min);
-            let msg = format!("caught {}/{} seeded bugs ({:.0}%; minimum {min}%){}", m.killed, m.judged(), s * 100.0, timeouts_note(&m));
+            let msg = format!("caught {}/{} seeded bugs ({:.0}%; minimum {min}%){}", m.killed, m.judged(), s * 100.0, unjudged_note(&m));
             if ok {
                 ui::ok(&msg);
             } else {
@@ -569,8 +664,11 @@ pub fn render(rec: &Record, title: &str) -> String {
     match &rec.coverage {
         Some(c) => {
             s += &format!("Coverage of changed lines: {}/{} executable lines ran under the tests.\n", c.covered, c.executable);
+            if !c.unmeasured.is_empty() {
+                s += &format!("\n**Not in the coverage report, so not measured:** {}\n", c.unmeasured.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", "));
+            }
             if c.uncovered.is_empty() {
-                s += "\nEvery changed executable line ran under the tests.\n";
+                s += if c.unmeasured.is_empty() { "\nEvery changed executable line ran under the tests.\n" } else { "\nEvery changed line the report covers ran under the tests.\n" };
             } else {
                 s += "\n**Not covered by any test — review these by hand:**\n\n";
                 for (f, l) in &c.uncovered {
@@ -587,6 +685,12 @@ pub fn render(rec: &Record, title: &str) -> String {
             s += &format!("\n### Seeded bugs\n\n{} of {} small bugs seeded in the changed lines made a test fail.\n", m.killed, m.judged());
             if m.timed_out > 0 {
                 s += &format!("{} more ran past the timeout; a timeout is not counted as caught.\n", m.timed_out);
+            }
+            if m.not_built > 0 {
+                s += &format!("{} more did not build; a bug the compiler rejects says nothing about the tests, so it is not counted.\n", m.not_built);
+            }
+            if m.not_run > 0 {
+                s += &format!("{} more could not run (the harness failed, not the code) and are not counted.\n", m.not_run);
             }
         }
         if !m.survivors.is_empty() {
@@ -638,10 +742,10 @@ pub fn render(rec: &Record, title: &str) -> String {
     s
 }
 
-/// `egm-dsh evidence FEATURE [--out FILE] [--no-mutation]`.
-pub fn evidence_cmd(p: &Project, slug: &str, out: Option<&Path>, with_mutation: bool) -> anyhow::Result<bool> {
+/// `egm-dsh evidence FEATURE [--out FILE] [--no-mutation] [--base REF]`.
+pub fn evidence_cmd(p: &Project, slug: &str, out: Option<&Path>, with_mutation: bool, base: Option<&BaseRules>) -> anyhow::Result<bool> {
     let f = p.load_feature(slug)?;
-    let rec = check(p, slug, with_mutation, false)?;
+    let rec = check(p, slug, with_mutation, false, base)?;
     let md = render(&rec, &f.title);
     match out {
         Some(path) => {
@@ -654,8 +758,8 @@ pub fn evidence_cmd(p: &Project, slug: &str, out: Option<&Path>, with_mutation: 
 }
 
 /// `egm-dsh risk FEATURE`.
-pub fn risk_cmd(p: &Project, slug: &str) -> anyhow::Result<()> {
-    let rec = check(p, slug, true, false)?;
+pub fn risk_cmd(p: &Project, slug: &str, base: Option<&BaseRules>) -> anyhow::Result<()> {
+    let rec = check(p, slug, true, false, base)?;
     let t = rec.tier.unwrap_or(Tier::High);
     ui::egm(&format!("{slug}: risk {}", t.as_str()));
     for r in &rec.risk_reasons {
@@ -709,14 +813,19 @@ pub fn log_time(p: &Project, slug: &str, minutes: f64, what: &str) -> anyhow::Re
 pub fn ci_template() -> String {
     r#"# .github/workflows/egm-gate.yml — written by `egm-dsh ci-template`
 # Blocks a merge unless every built feature's evidence holds: design unchanged,
-# no drift, frozen tests untouched and committed before the code, every check
-# green, and enough seeded bugs caught. No model and no API key needed.
+# no drift, a passed code review, frozen tests untouched and committed before the
+# code, every check green, and enough seeded bugs caught. No model and no API key.
+# --base: the pull request is judged by the gate rules of the branch it merges into,
+# not by the ones it carries. Give this file and .egm-dsh/ a code owner: a pull
+# request can also edit them.
 name: egm-dsh evidence gate
 on:
   pull_request:
 jobs:
   gate:
     runs-on: ubuntu-latest
+    env:
+      BASE: origin/${{ github.base_ref }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -726,12 +835,12 @@ jobs:
         # set the repository variable EGM_DSH_GIT to the git URL of your egm-dsh source
         run: cargo install --git "${{ vars.EGM_DSH_GIT }}" --locked egm-dsh
       - name: Evidence gate
-        run: egm-dsh gate --all
+        run: egm-dsh gate --all --base "$BASE"
       - name: Evidence bundle
         if: always()
         run: |
           for f in $(ls .egm-dsh/features 2>/dev/null | sed 's/\.json$//'); do
-            egm-dsh evidence "$f" --no-mutation --out "evidence-$f.md" || true
+            egm-dsh evidence "$f" --no-mutation --base "$BASE" --out "evidence-$f.md" || true
           done
       - uses: actions/upload-artifact@v4
         if: always()
@@ -740,4 +849,95 @@ jobs:
           path: evidence-*.md
 "#
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(root).output().unwrap().status.success();
+        assert!(ok, "git {args:?}");
+    }
+
+    fn set_min(p: &mut Project, min: u32) {
+        p.config.gate.mutation_min = min;
+        std::fs::write(Project::egm_dir(&p.root).join("config.json"), serde_json::to_string_pretty(&p.config).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_branch_is_judged_by_its_base_rules() {
+        let root = crate::safety::scratch_dir("base-rules");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        git(&root, &["add", "a.txt"]);
+        git(&root, &["commit", "-qm", "before egm-dsh"]);
+        git(&root, &["branch", "bare"]);
+        let mut p = Project::init(&root, Config::default()).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+        git(&root, &["switch", "-qc", "feature"]);
+
+        // nothing changed: the same rules, no signal
+        assert!(use_base_rules(&mut p, "main").unwrap().changes.is_empty());
+
+        // the branch lowers the bar: main's 60 is used, and the change is named
+        set_min(&mut p, 0);
+        git(&root, &["commit", "-qam", "lower the bar"]);
+        let base = use_base_rules(&mut p, "main").unwrap();
+        assert_eq!(p.config.gate.mutation_min, 60);
+        assert_eq!(base.changes, ["`gate.mutation_min`: 60 → 0"]);
+
+        // main moves on: its new rule applies, but the branch is not blamed for it
+        let mut p = Project::open(&root).unwrap();
+        set_min(&mut p, 60);
+        git(&root, &["commit", "-qam", "put it back"]);
+        git(&root, &["switch", "-q", "main"]);
+        set_min(&mut p, 80);
+        git(&root, &["commit", "-qam", "raise the bar"]);
+        git(&root, &["switch", "-q", "feature"]);
+        let mut p = Project::open(&root).unwrap();
+        assert!(use_base_rules(&mut p, "main").unwrap().changes.is_empty());
+        assert_eq!(p.config.gate.mutation_min, 80);
+
+        // no rules on the base yet: used, but named as a change (high risk)
+        assert_eq!(use_base_rules(&mut p, "bare").unwrap().changes.len(), 1);
+        // a ref that does not resolve fails; it never falls back to the branch
+        assert!(use_base_rules(&mut p, "origin/nowhere").is_err());
+        assert!(use_base_rules(&mut p, "--all").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A real Cargo project: the only seeded bug a test sees is judged, the one rustc rejects is not.
+    #[test]
+    fn a_seeded_bug_that_does_not_compile_is_not_a_catch() {
+        let root = crate::safety::scratch_dir("cargo-mutants");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        // `[u8; 2]` → `[u8; 3]` does not type-check; `41 → 42` compiles and no test notices it
+        std::fs::write(root.join("src/lib.rs"), "pub fn pair() -> [u8; 2] {\n    [b'a', b'b']\n}\npub fn odd() -> u8 {\n    41\n}\n#[test]\nfn runs() {\n    pair();\n    odd();\n}\n").unwrap();
+        let mut p = Project::init(&root, Config::default()).unwrap();
+        p.config.safety.sandbox = crate::safety::SandboxKind::None;
+        p.config.acceptance_cmd = ["cargo", "test", "--offline", "-q"].map(String::from).to_vec();
+        p.config.gate.mutant_timeout_secs = 120;
+        let f: Feature = serde_json::from_value(serde_json::json!({
+            "slug": "x", "title": "X", "idea": "", "doc": "x.md", "elephant_session": null,
+            "gate": {"phase": "built", "doc_hash": 1, "passed_hash": 1}, "goldfish_runs": 1,
+            "first_verdict": null, "label": null, "built_files": {}, "built_doc_hash": 1
+        })).unwrap();
+        let changed = BTreeMap::from([("src/lib.rs".to_string(), BTreeSet::from([1, 5]))]);
+        let m = mutation(&p, &f, &changed, false).unwrap();
+        assert_eq!(m.problem, None);
+        assert_eq!((m.tried, m.not_built, m.killed, m.survivors.len()), (2, 1, 0, 1), "{m:?}");
+        assert!(!m.passes(50), "the compile error used to score 1 of 2");
+        let _ = std::fs::remove_dir_all(crate::safety::mutant_cache_dir(&p.root));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_ci_template_judges_by_the_base() {
+        let t = ci_template();
+        assert!(t.contains("egm-dsh gate --all --base \"$BASE\"") && t.contains("BASE: origin/${{ github.base_ref }}"));
+    }
 }

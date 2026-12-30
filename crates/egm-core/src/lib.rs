@@ -13,6 +13,7 @@ pub mod escalate;
 pub mod estimate;
 pub mod evidence;
 pub mod gate;
+pub mod guard;
 pub mod executor;
 pub mod fix;
 pub mod goldfish;

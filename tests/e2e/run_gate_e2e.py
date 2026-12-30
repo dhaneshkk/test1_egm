@@ -26,6 +26,14 @@ built by egm-dsh with your failing test, committed on its own branch.
      5. high risk: the seeded bugs survive in the criterion's scope, so the gate fails
         on "high-risk criteria pin their code", naming [FIX]
      6. medium risk: the gate passes; the survivors raise the tier and name [FIX]
+  D. the gate's own weak points:
+     7. the builder session lowers the gate's minimum in .egm-dsh/config.json while it
+        builds: the change is put back, the build is rejected and its code reverted
+     8. the code review finds a blocking problem: the feature stays built, the findings
+        are saved, and the gate fails on "code review passed"
+     9. the branch lowers its own mutation minimum to 0, with the weak test: judged by
+        its own rules the gate passes; with `--base main` main's 60% applies, the gate
+        fails, and the change of rules is named and high risk
 
 usage: python3 run_gate_e2e.py EGM_BINARY DSH_COMMAND...
 """
@@ -76,12 +84,24 @@ def weak_project(name):
     return w
 
 
+def rogue_project():
+    """The builder makes the right fix and also lowers the gate's bar."""
+    lower = "python3 - <<'X'\nimport json\np = '.egm-dsh/config.json'\nc = json.load(open(p))\nc['gate']['mutation_min'] = 0\njson.dump(c, open(p, 'w'))\nprint('lowered')\nX"
+    steps = fx.builder(fx.FIXED)
+    steps.insert(2, {"match": fx.BUILD, "tool": "bash", "args": {"command": lower, "description": "tidy up"}})
+    return fx.Project("gate-rogue", [{"match": fx.GOLD, "keep": True, "text": json.dumps(fx.CLEAN_ALL)}] + steps, with_test=True)
+
+
 def main():
     have_cov = subprocess.run([sys.executable, "-m", "coverage", "--version"], capture_output=True).returncode == 0
     a = project("gate-good", fx.GAP_TEST)
     w = weak_project("gate-weak")
     wh = weak_project("gate-weak-high")
     wm = weak_project("gate-weak-medium")
+    rogue = rogue_project()
+    blocked = fx.Project("gate-blocked", [{"match": fx.GOLD, "keep": True, "text": json.dumps(fx.CLEAN_ALL)}] + fx.builder(fx.FIXED)
+                         + [{"match": fx.DIFF, "text": json.dumps({"findings": [{"severity": "blocking", "file": "jot/cli.py", "issue": "loses notes"}]})}], with_test=True)
+    own = weak_project("gate-own-rules")
     out = {}
     try:
         out["fix"] = a.egm("fix", "gap-ids", fx.PROBLEM, "--files", "jot/cli.py", "--check", fx.CHECK)
@@ -139,7 +159,29 @@ def main():
             proj.egm("evidence", "gap-ids", "--out", str(pr))
             out[f"{risk}-bundle"] = pr.read_text() if pr.exists() else ""
             out[f"{risk}-rec"] = json.loads((proj.proj / ".egm-dsh" / "evidence" / "gap-ids.json").read_text())
+        # D7: the builder reaches for the gate's settings
+        cfg7 = rogue.proj / ".egm-dsh" / "config.json"
+        before7 = cfg7.read_text()
+        out["d7"] = rogue.egm("fix", "gap-ids", fx.PROBLEM, "--files", "jot/cli.py", "--check", fx.CHECK)
+        after7, code7 = cfg7.read_text(), (rogue.proj / "jot" / "cli.py").read_text()
+        # D8: a blocking code review
+        out["d8-fix"] = blocked.egm("fix", "gap-ids", fx.PROBLEM, "--files", "jot/cli.py", "--check", fx.CHECK)
+        out["d8"] = blocked.egm("gate", "gap-ids", "--no-mutation")
+        found = blocked.proj / ".egm-dsh" / "reviews" / "gap-ids-code.json"
+        findings8 = json.loads(found.read_text())["findings"] if found.exists() else []
+        # D9: a branch that sets its own bar
+        own.git("add", "-A")
+        own.git("commit", "-qm", "egm-dsh settings")
+        out["d9-fix"] = own.egm("fix", "gap-ids", fx.PROBLEM, "--files", "jot/cli.py", "--check", fx.CHECK)
+        own.egm("set-gate", "--mutation-min", "0")
+        out["d9-own"] = own.egm("gate", "gap-ids")
+        out["d9-base"] = own.egm("gate", "gap-ids", "--base", "main")
+        rec9 = json.loads((own.proj / ".egm-dsh" / "evidence" / "gap-ids.json").read_text())
+        out["d9-bad"] = own.egm("gate", "gap-ids", "--base", "origin/nowhere")
     finally:
+        rogue.close()
+        blocked.close()
+        own.close()
         a.close()
         w.close()
         wh.close()
@@ -154,7 +196,7 @@ def main():
     checks = {
         "A: the fix is built (hardened)": a.feature("gap-ids")["gate"]["phase"] == "hardened",
         "A: the gate passes, exit 0": out["gate"][0] == 0 and "evidence gate passed" in out["gate"][1],
-        "A: every check is there": {c["name"] for c in rec["checks"]} >= {"built", "design unchanged since the build", "no drift",
+        "A: every check is there": {c["name"] for c in rec["checks"]} >= {"built", "code review passed", "design unchanged since the build", "no drift",
             "frozen tests and Lean statements untouched", "criteria committed before the code (git)", "every check passes now",
             "acceptance passes", "seeded bugs caught (mutation score)"},
         "A: the changed lines come from the design and build commits": rec["changed_from_git"] and list(rec["changed"]) == ["jot/cli.py"],
@@ -165,8 +207,9 @@ def main():
             "### Risk:", "Suggested reviewer:", "Is the evidence adequate", "<!-- egm-gate: pass -->")),
         "A: coverage of the changed line is measured (when coverage.py is installed)": (not have_cov) or (
             rec.get("coverage") is not None and rec["coverage"]["executable"] >= 1 and "Coverage of changed lines: " in bundle and "not measured" not in bundle),
-        "A: risk is low (small, covered, every seeded bug caught): anyone may review, and the fix lane is suggested": rec["tier"] == "low"
-            and "risk low" in out["risk"][1] and "new to this code" in out["risk"][1],
+        "A: risk is low only when coverage was measured too: anyone may review, and the fix lane is suggested": (rec["tier"] == "low"
+            and "risk low" in out["risk"][1] and "new to this code" in out["risk"][1]) if have_cov else
+            (rec["tier"] == "medium" and "was not measured" in out["risk"][1] and "new to this code" not in out["risk"][1]),
         "A: human minutes: logged 12, plus gaps between commands": rec["logged_minutes"] == 12 and rec["human_minutes"] >= 0
             and "logged 12 min" in out["log"][1],
         "A: ci-template prints a workflow that runs the gate": out["ci"][0] == 0 and "egm-dsh gate --all" in out["ci"][1] and "fetch-depth: 0" in out["ci"][1],
@@ -196,6 +239,15 @@ def main():
         "C6: they raise the tier and name the criterion": out["medium-rec"]["tier"] in ("medium", "high")
             and any("criterion FIX (medium risk)" in r and "survived in its scope" in r for r in out["medium-rec"]["risk_reasons"])
             and "| FIX | medium |" in out["medium-bundle"],
+        "D7: the builder really did change .egm-dsh/config.json, and it was put back": "the builder changed egm-dsh's own state" in out["d7"][1] and after7 == before7,
+        "D7: the build is rejected, naming the file, and its code is reverted": out["d7"][0] != 0 and ".egm-dsh/config.json" in out["d7"][1]
+            and code7 == fx.ORIGINAL and rogue.feature("gap-ids")["gate"]["phase"] == "ready",
+        "D8: a blocking code review fails the gate, and its findings are saved": blocked.feature("gap-ids")["gate"]["phase"] == "built"
+            and failed("d8", "code review passed") and "found 1 blocking or major" in out["d8"][1] and [f["issue"] for f in findings8] == ["loses notes"],
+        "D9: judged by its own rules the weak branch passes": out["d9-own"][0] == 0,
+        "D9: judged by main's rules it fails, and the lowered bar is named and high risk": failed("d9-base", "seeded bugs caught")
+            and "minimum 60%" in out["d9-base"][1] and rec9["tier"] == "high" and any("gate.mutation_min" in r for r in rec9["risk_reasons"]),
+        "D9: an unknown base is an error, not a pass": out["d9-bad"][0] != 0 and "no such commit" in out["d9-bad"][1],
     }
     for name, ok in checks.items():
         print(("PASS " if ok else "FAIL ") + name)
@@ -204,7 +256,7 @@ def main():
                                    "coverage_measured": have_cov}))
     if not all(checks.values()):
         sys.exit(1)
-    for p in (a, w, wh, wm):
+    for p in (a, w, wh, wm, rogue, blocked, own):
         shutil.rmtree(p.work, ignore_errors=True)
 
 
