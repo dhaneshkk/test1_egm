@@ -486,7 +486,7 @@ pub const MIN_PER_CLASS: i64 = 29;
 /// MCC from a confusion matrix; `None` when a margin is empty.
 pub fn mcc(tp: f64, fp: f64, tn: f64, fn_: f64) -> Option<f64> {
     let d = ((tp + fp) * (tp + fn_) * (tn + fp) * (tn + fn_)).sqrt();
-    (d > 0.0).then(|| (tp * tn - fp * fn_) / d)
+    (d > 0.0).then_some((tp * tn - fp * fn_) / d)
 }
 
 #[page("/p/{project}/metrics")]
