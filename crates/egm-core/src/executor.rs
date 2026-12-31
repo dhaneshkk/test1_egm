@@ -65,6 +65,7 @@ pub fn alarms(assumptions: &[Assumption], doc: &Doc, corpus_norm: &str, first_id
             skip_verify: true,
             caught_by: None,
             vote: None,
+            detail: String::new(),
         };
         alarm::ground(&mut al, doc, corpus_norm);
         out.push(al);

@@ -251,12 +251,27 @@ pub struct Config {
     /// Run the invariants stage. Its answer is display only (no alarm comes from it), so it is off by default.
     #[serde(default)]
     pub invariants_stage: bool,
+    /// Run upstream EGM's codebase-details stage: the doc's claims about existing code,
+    /// checked against the files it links. A contradiction blocks. Off by default until
+    /// labelled docs show it catches more than it costs.
+    #[serde(default)]
+    pub codebase_details_stage: bool,
     /// The evidence gate: mutation minimum, coverage command, risk paths.
     #[serde(default)]
     pub gate: GateSettings,
 }
 
 impl Config {
+    /// Goldfish stages that do not run in a round: the opt-in ones that are off.
+    pub fn off_stages(&self) -> Vec<crate::goldfish::Stage> {
+        use crate::goldfish::Stage;
+        [(Stage::Invariants, self.invariants_stage), (Stage::CodebaseDetails, self.codebase_details_stage)]
+            .into_iter()
+            .filter(|(_, on)| !on)
+            .map(|(s, _)| s)
+            .collect()
+    }
+
     pub fn limits_for(&self, slug: &str) -> crate::run::Limits {
         self.budget_overrides.get(slug).copied().unwrap_or(self.budgets)
     }
@@ -321,6 +336,7 @@ impl Default for Config {
             zoom_out_in_dsh: true,
             readiness_votes: 3,
             invariants_stage: false,
+            codebase_details_stage: false,
             gate: GateSettings::default(),
             budgets: Default::default(),
             budget_overrides: BTreeMap::new(),
@@ -655,6 +671,19 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, u64>) {
 #[cfg(test)]
 mod reviewer_routing_tests {
     use super::*;
+
+    #[test]
+    fn opt_in_stages_are_off_by_default_and_an_old_config_reads_as_off() {
+        use crate::goldfish::Stage;
+        let mut c = Config::default();
+        assert_eq!(c.off_stages(), vec![Stage::Invariants, Stage::CodebaseDetails]);
+        c.codebase_details_stage = true;
+        assert_eq!(c.off_stages(), vec![Stage::Invariants]);
+        let mut v = serde_json::to_value(Config::default()).unwrap();
+        v.as_object_mut().unwrap().remove("codebase_details_stage");
+        let old: Config = serde_json::from_value(v).unwrap();
+        assert!(!old.codebase_details_stage, "a config written before the stage existed keeps it off");
+    }
 
     #[test]
     fn only_the_read_only_goldfish_roles_of_a_dsh_project_run_built_in() {

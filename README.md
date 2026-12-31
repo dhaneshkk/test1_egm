@@ -5,7 +5,7 @@
 It is an independent project. Google publishes its own [Elephant-Goldfish Model plugin](https://github.com/google/elephant-goldfish-model), installed as `egm`; this CLI is named `egm-dsh` and keeps its state in `.egm-dsh/` so the two never collide. egm-dsh's goldfish run as Google's reviewer personas, vendored under Apache-2.0 (see [Upstream personas](#upstream-personas-and-standards)).
 
 - **Elephant** — a long design conversation that remembers everything. egm-dsh runs it as one DeepSeek Harness session in **read-only** mode, so the agent can read your repository but cannot write a line of code. It interrogates you, then writes the design doc one section at a time.
-- **Goldfish** — five brand-new sessions with no memory. Each reads only the design doc and the files it links, then explains it back (Naive Reader), criticizes it (Design Critic), zooms out to check simplicity and reuse (Skeptical Architect), says whether it could build it (Tech Lead), and restates the acceptance criteria as checkable predicates. If a goldfish is confused, the doc is missing context.
+- **Goldfish** — five brand-new sessions with no memory. Each reads only the design doc and the files it links, then explains it back (Naive Reader), criticizes it (Design Critic), zooms out to check simplicity and reuse (Skeptical Architect), says whether it could build it (Tech Lead), and restates the acceptance criteria as checkable predicates. An opt-in sixth checks what the doc says about the existing code against the files it links (Codebase Details). If a goldfish is confused, the doc is missing context.
 - **Gate** — `egm-dsh build` is refused until a goldfish passes the *current* revision of the doc. Editing the doc reopens the design. The gate is proved in Lean 4 and re-checked by a bounded model check in the Rust tests.
 
 - **Small steps** — egm-dsh works per feature: one small design doc, one gate, one build. You get iterative, spec-driven development by cutting the work into a chain of small features, not by writing one big spec. Steps can depend on each other, build in phases, and hand shared files from one step to the next.
@@ -114,6 +114,7 @@ egm-dsh goldfish rate-limit                                # sections it lacks (
 | `draft <f> [--section S]… [--per-section] [--max-words N]` | read-only, same session | the elephant writes the doc in one turn (sections it leaves out are drafted one by one); `--section` is repeatable, several go in one turn; egm saves them |
 | `adopt <f> --doc PATH` | none | register an existing doc; the gate starts at `designing` |
 | `goldfish <f> [--cross-family] [--fail-fast]` | read-only, 5 fresh sessions | comprehension, critic, zoom-out, readiness, invariants → verdict; `--fail-fast`: egm-dsh's own checks, then readiness alone, then the rest |
+| `goldfish <f> --step [--restart]` | read-only, one stage per call | one reviewer per call, big picture first (zoom-out, comprehension, critic, codebase-details if on, readiness, invariants if on); fix the doc between calls and the stage you last saw runs again; one more call after the last stage gives the verdict ([stepped review](#stepped-review-goldfish---step)) |
 | `escalate <f>` | read-only, elephant session | after NOT READY: each open question is answered from the repository (egm-dsh checks the cited file and quote) or becomes a decision with labelled options |
 | `decide <f> [# KEY \| # --other TEXT]` | none | list the decisions, or record a choice |
 | `loop <f> [--max-rounds 5] [--stall 2] [--full]` | read-only sessions | fail-fast goldfish → escalate → redraft rounds; redrafts on its own only when the repository answered everything; stops for decisions, stalls, budgets, READY; never builds |
@@ -131,7 +132,7 @@ egm-dsh goldfish rate-limit                                # sections it lacks (
 | `log-time F MINUTES [--what …]` | — | minutes spent outside egm-dsh, added to the feature's human time |
 | `ci-template` | — | a GitHub Actions workflow that runs the gate |
 | `set-gate [--mutation-min P] [--mutants N] [--coverage-cmd "…"] [--coverage-file F] [--risk-path P]` | 60%, 30, none, lcov.info | evidence gate settings |
-| `set-review [--votes N] [--invariants \| --no-invariants]` | 3 readers, invariants off | readiness readers that vote (a strict majority blocks); the display-only invariants stage |
+| `set-review [--votes N] [--invariants \| --no-invariants] [--codebase-details \| --no-codebase-details]` | 3 readers, invariants off, codebase-details off | readiness readers that vote (a strict majority blocks); the display-only invariants stage; the codebase-details stage, which checks the doc's claims about existing code against the files it links |
 | `set-draft-words <n> \| --none` | none | ask for at most n words per section when drafting or redrafting; overruns are reported |
 | `set-ceiling <tokens> \| --none` | none | per-feature token ceiling; a goldfish round whose estimate would cross it is refused before it starts |
 | `set-verification --require lean,mcc,sam,chat-completions \| --none` | none | what every doc's `## Verification` must define; checked by egm-dsh, a missing item blocks |
@@ -303,6 +304,39 @@ A goldfish must know only the design doc and what it links. Telling it so is not
 With the built-in reviewer (the default), only zoom-out still runs in a stage; the other goldfish have no tools at all (see "The built-in reviewer").
 
 Stages are removed when the review ends. If egm-dsh is interrupted, the Ctrl-C handler removes them. If it is killed outright, the next command does.
+
+## Stepped review: `goldfish --step`
+
+A normal `goldfish` round runs every stage and gives one verdict. `goldfish <f> --step` runs **one reviewer per call** instead, in the order upstream EGM's interactive review uses: big picture first.
+
+```sh
+egm-dsh goldfish delete --step   # step 0: egm-dsh's own checks, if they find gaps (no model call)
+egm-dsh goldfish delete --step   # step 1 of 4: zoom-out
+egm-dsh goldfish delete --step   # step 2 of 4: comprehension
+vim docs/designs/delete.md       # fix what it found
+egm-dsh goldfish delete --step   # step 2 of 4 again, on the new doc
+egm-dsh goldfish delete --step   # step 3: critic, step 4: readiness, …
+egm-dsh goldfish delete --step   # every stage shown: the verdict
+```
+
+- **Order.** Zoom-out, comprehension, critic, codebase-details (if on), readiness (all its voting readers), invariants (if on).
+- **Precheck first.** If egm-dsh's own checks find gaps, the first call shows them and calls no model. They block whatever the reviewers say, so you can fix them before spending anything; the next call starts the reviewers anyway.
+- **Each step is a preview.** It prints that reviewer's findings, with their `detail`, and checks their quotes against the doc: a quote the doc lacks shows as dropped. The verifier and the verdict wait for the end. Nothing is recorded as a goldfish verdict, and the gate does not move.
+- **Edit between steps.** If the doc or a linked file changed since the stage you last saw, the next call runs that stage again on the new revision, so you see whether the fix worked. It doesn't advance.
+- **The verdict.** Once every stage has been shown, one more call does three things:
+  - runs again every stage whose answer was given on an older revision, or failed;
+  - runs grounding, triage and the verifier;
+  - decides with the same rules as a full round.
+
+  The review is saved like any other (`"stepped": true`) and moves the gate exactly as `goldfish` does.
+- **Not available with:** combined mode (economy preset, fix lane), which answers every stage in one session, and `--cross-family`.
+- **Start over** with `--step --restart`. A stepped review in progress lives in `.egm-dsh/steps/<feature>.json`.
+- **Cost.** Each step is checked against the token ceiling for just its own sessions. Stages you re-run after edits cost extra, but you only re-run what you chose to fix, and the final call re-runs only the stale ones.
+- **Proved** (`namespace EgmStep` in `proofs/EgmGate.lean`):
+  - `step_precheck_first`: egm-dsh's own checks come before any model call;
+  - `changed_doc_reruns`: a changed doc re-runs the stage you were looking at;
+  - `finish_after_every_stage`: the verdict step comes only after every stage was shown, and re-runs exactly the stale or failed ones (`finish_reruns_stale`);
+  - `ready_reads_only_current`: READY needs a usable answer from every stage given on the current revision, which is what a full round reads. Stepping changes when a person sees each reviewer, never what can pass.
 
 ## Loop, checklist, and the builder as the last goldfish
 
@@ -684,6 +718,10 @@ egm's own alarms (missing sections, criteria with no check) are never dropped. E
 **Fewer output tokens.** Output costs 4× a cache miss on Flash, and it's most of a review's time. Three changes:
 - **The invariants stage is off.** Its answer was display only: no alarm comes from it, and egm-dsh's own check that every criterion names a check does that job. Turning it off saves one session per review and changes no verdict. `egm-dsh set-review --invariants` turns it back on.
 - **Brief answers.** Every stage is asked for at most 5 items per list, most important first, and at most 40 words per text field. A Blocker comes before a Nit, so the cap never hides the finding that blocks.
+- **`detail`, for the nuance the cap cuts.** Every finding, question and comprehension point has an optional `detail` field with no 40-word limit (up to 150 words): the reviewer's reasoning, how the item connects to others, how sure it is.
+  - **Who sees it.** It is printed under the item, kept in the review, sent to the elephant by `escalate` ("The reviewer's reasoning: …") and shown on egm-team's feature page under **Reviewer's reasoning**.
+  - **What never reads it.** Grounding, triage, the verifier and the verdict. Two reviews that differ only in `detail` decide the same (`detail_never_changes_the_verdict`), and the verifier's prompt is built field by field without it. A long, persuasive explanation therefore cannot talk an alarm past the gate or into it.
+  - **Cost.** Reviewers are told to leave it empty when the short field says it all, so it costs output tokens only where it adds something.
 - **Reasoning is recorded.** The built-in reviewer reports reasoning tokens per call (`reasoning` in `usage.jsonl` and in each review's `calls`), and `bench/evaluate.py` prints output and reasoning per stage. The next real run therefore shows which stage's reasoning effort is worth lowering. The effort itself isn't lowered without that evidence.
 
 The vote adds two short readiness sessions, and the invariants stage removes one. Only a real run shows the net change in output; `evaluate.py` reports it.
@@ -703,7 +741,7 @@ Once you have enough verifier judgments, a trained model can predict which alarm
 
 ## Upstream personas and standards
 
-Four goldfish stages run as the reviewer personas from Google's Elephant-Goldfish Model plugin ([google/elephant-goldfish-model](https://github.com/google/elephant-goldfish-model), commit `3d0b348`), each judged against the matching upstream standard:
+Four goldfish stages run as the reviewer personas from Google's Elephant-Goldfish Model plugin ([google/elephant-goldfish-model](https://github.com/google/elephant-goldfish-model), commit `0ea9ff6`, 2026-12-11), each judged against the matching upstream standard:
 
 | Stage | Upstream persona (`agents/`) | Standard (`resources/document_standards/`) |
 |---|---|---|
@@ -712,6 +750,7 @@ Four goldfish stages run as the reviewer personas from Google's Elephant-Goldfis
 | zoom-out | `zoom_out.md` (Skeptical Architect) | `zoom-out-standard.md` |
 | readiness | `implementation_readiness.md` (Tech Lead) | `implementation-readiness-standard.md` |
 | invariants | egm-dsh's own | — |
+| codebase-details (opt-in) | `codebase_details.md` (Codebase Details Goldfish) | `implementation-readiness-standard.md` |
 
 The files are vendored unmodified in `vendor/egm-official/` with the Apache-2.0 `LICENSE` and a `NOTICE` recording their source. egm-dsh is not affiliated with Google, and upstream describes its plugin as "not an officially supported Google product".
 
@@ -721,6 +760,32 @@ What egm-dsh changes in use:
 - **Severity.** Upstream `Blocker` (and the older `blocking`) raises a blocking alarm. `Major` and `Nit` are shown but never block. `proofs/EgmPersonas.lean` proves both rules.
 - **Zoom-out.** Zoom-out runs on the critic's model and is the one stage allowed to search the repository, read-only, to check for components it could reuse. It blocks only when the objective cannot be determined or the design cannot work. Over-engineering and missed reuse are `Major`, because a cheap reviewer's YAGNI opinion is the kind of alarm most likely to be false. Its alarms go through grounding and the verifier like any other model alarm, and adding the stage can only make the gate stricter (`adding_a_stage_never_unblocks`).
 - **Document sections.** Docs gain `Goals and non-goals` and `Risks and mitigations`, which the upstream Feature Specification Standard requires. The elephant's drafting guidance includes the Alternatives Rule and the Zero-Decision Rule.
+- **Codebase-details (opt-in).** `egm-dsh set-review --codebase-details` adds upstream's Codebase Details Goldfish as a sixth stage. It checks what the doc says about how the existing code works today against the files the doc links, and runs on the critic's model, judged against the implementation-readiness standard as upstream does.
+  - **What blocks.** Only a contradiction: the doc states current behavior the code does not have, or says a file, function, field or flag exists in a file it read and it does not. The finding must quote the doc's words and name the contradicting file.
+  - **What does not block.** A claim about a file the reviewer was not given is `Major`, with a request to link it: a goldfish knows only the doc and its links, so it cannot call that claim false. Omitted behavior the change depends on is `Major`; the rest is `Nit`. Upstream's audit of exhaustive documentation (every function and constant described) is kept as `Major`/`Nit` too, because a design doc is not API reference.
+  - **Ignored.** Files the Implementation map will create, and the map's lack of `Create`/`Modify` marks.
+  - **Checks on its alarms.** They go through grounding (a quote that is not in the doc or its links is dropped) and the verifier like any other model alarm.
+  - **Cost and verdicts.** With the stage off (the default), no request is made and verdicts are exactly as before (`off_stage_changes_nothing`). Turned on, it costs one critic session per round and can only add reasons to block (`on_stage_never_unblocks`). It is off by default until labelled docs show it catches more real problems than it raises false ones; run `bench/evaluate.py` with and without it on your own docs.
+
+### Upstream changes since `3d0b348`, and how egm-dsh takes them
+
+The pin moved from `3d0b348` (2026-10-23) to `0ea9ff6` (2026-12-11). Three vendored files changed upstream; the other four are byte-for-byte the same.
+
+| Upstream change | What egm-dsh does |
+|---|---|
+| **Naive Reader paraphrases first** (`comprehension.md`): write what the doc proposes and how the system works today; a section that cannot be paraphrased is a gap even when every term is defined. Flag only project-specific terms, never general engineering ones. | Already the shape of the comprehension JSON (`problem`, `current_mechanism`, `proposed_change`). The stage prompt now also says a section it cannot paraphrase is unclear, and that general engineering terms are not. Upstream makes an unparaphrasable section a 🔴 Blocker; egm-dsh keeps comprehension points as notes, as decided after the second head-to-head run, because they were its largest source of false alarms. Changing that changes the gate and needs approval. |
+| **Alternatives must give concrete reasons** (`feature-spec-standard.md`): concrete technical or scope trade-offs, and no rejection pinned on a maintainer without a link to their issue, discussion or PR. | Critic judges against the new text. The elephant's guidance for `Alternatives considered` asks for the same. |
+| **Exact file boundary** (`implementation-readiness-standard.md`): exact repository-relative paths, usable as a write allowlist; a glob only for generated output. | egm-dsh already enforces this: `egm-dsh build` lets the agent change only the files in the Implementation map. The elephant's guidance now says paths are exact, with no globs and no extra files for adjacent refactors or new dependencies. |
+| **Uncited Blockers and Majors are marked `unverified`** (`egm-review` consolidation). | egm-dsh's grounding already does this mechanically for every blocking alarm: its quote is checked against the doc and the files it links, and an alarm with no evidence is labelled as such. |
+| **Upstream template nests `### Verification Plan` under `## Detailed Implementation Plan`.** | An adopted doc's Implementation map now stops at that subsection, so commands such as `` `cargo test` `` in its bullets are never taken as files the build may change. |
+| **Skill folders renamed** (`skills/egm_review` → `skills/egm-review`), and skills now link `docs/` and `resources/execution_instructions.md`. | `bench/` installs `docs/` with the plugin and finds the skill under either name; CI's head-to-head self-test runs against `0ea9ff6`. The two real head-to-head runs reported below used `3d0b348`. |
+
+**Upstream additions egm-dsh does not adopt (yet):**
+
+- **Other new reviewer personas.** `inventive_catalyst.md` is a TRIZ reviewer that looks for contradictions. `structural.md` and `style.md` review structure and prose. Each would be a new goldfish stage. A new stage can only make the gate stricter (`adding_a_stage_never_unblocks`), but it adds cost and false alarms, so each needs labelled docs showing it helps before it runs by default. `codebase_details.md` is adopted as the opt-in codebase-details stage (above).
+- **Model-run drift report** (`egm-drift-report`). `egm-dsh drift` stays model-free: it compares built files and the doc hash, which is cheaper and gives the same answer every time.
+- **EGM Lite, `/egm` workflow router, bootstrap and ChatGPT and other harness adapters.** These are workflow and packaging for other agents. egm-dsh's own CLI and `egm-team` already cover the flow on DeepSeek Harness.
+- **The review loop stops on convergence, not on zero findings.** `egm-dsh loop` already stops at READY, at a question only a person can answer, at its budgets, and on a stall (open findings stop falling for `--stall` rounds), which is proved in `EgmLoop`.
 
 ### Head-to-head with the official skills
 
@@ -1033,7 +1098,9 @@ The default launcher is `npx -y @deepseek-ai/dsh@latest`; set `"dsh_command"` in
 | `build` enters `built` only from `ready`; editing the doc reopens design | `build_enters_only_from_ready`, `edit_reopens` |
 | Any open question or blocking finding fails the goldfish | `verdict_question_fails`, `verdict_blocking_fails`, `verdict_exact` |
 | False-alarm mitigation only drops a model-raised alarm with a recorded reason, never egm's own; the gate passes only if every alarm was dropped that way | `proofs/EgmGate.lean`: `dropped_has_reason`, `egm_alarms_survive`, `pass_after_mitigation` |
-| Only an upstream `Blocker` blocks; `Major`/`Nit` never do. Adding a review stage (zoom-out) can only add reasons to block, and any surviving alarm from it blocks | `proofs/EgmPersonas.lean`: `only_blockers_block`, `major_and_nit_never_block`, `adding_a_stage_never_unblocks`, `surviving_stage_alarm_blocks` |
+| A stepped review (`goldfish --step`) shows egm-dsh's own gaps before any model call, re-runs the stage you saw when the doc changed, gives a verdict only after every stage was shown, re-runs exactly the stale or failed answers first, and is READY only with a usable answer from every stage on the current revision | `proofs/EgmGate.lean`, `namespace EgmStep`: `step_precheck_first`, `changed_doc_reruns`, `finish_after_every_stage`, `finish_reruns_stale`, `ready_reads_only_current`; `cargo test` (`step_plan_matches_the_lean_model`); `run_step_e2e.py` (real dsh: one stage per call, a re-run after an edit, no verdict until the end, only the stale stage runs again, the verifier confirms, `--restart`, combined mode refused) |
+| A reviewer's `detail` never changes the verdict: grounding, triage, the verifier and the verdict never read it | `proofs/EgmPersonas.lean`: `detail_never_changes_the_verdict`; `cargo test` (`detail_is_kept_shown_and_never_used_to_decide`: alarms equal but for `detail`, absent from the verifier prompt and the triage features); `run_step_e2e.py` (the verifier's request lacks it, `escalate` passes it to the elephant) |
+| Only an upstream `Blocker` blocks; `Major`/`Nit` never do. Adding a review stage (zoom-out, codebase-details) can only add reasons to block, and any surviving alarm from it blocks. An opt-in stage that is off (invariants, codebase-details) changes no verdict | `proofs/EgmPersonas.lean`: `only_blockers_block`, `major_and_nit_never_block`, `adding_a_stage_never_unblocks`, `surviving_stage_alarm_blocks`, `off_stage_changes_nothing`, `on_stage_never_unblocks`; `cargo test` (`goldfish`: a codebase-details Blocker is a blocking alarm, Major and Nit are not, its alarms come after every other stage's; `project`: both opt-in stages are off by default and an old config reads as off); `run_codebase_details_e2e.py` (real dsh: off by default with no request, a confirmed contradiction blocks, a Major does not, a Blocker with a quote the doc lacks is dropped by grounding, no unlinked file is ever sent) |
 | An oversized step never passes; phases are accepted only in order 1…n and `built` needs all n; drift is silenced for a file only by a later build listing it, and every built file stays checked; a step builds only after its dependencies, and a dependency cycle never builds | `proofs/EgmSteps.lean`: `oversized_never_passes`, `phases_in_order`, `built_needs_every_phase`, `edit_restarts_phases`, `silenced_needs_later_build`, `every_built_file_stays_checked`, `deps_built_first`, `cycle_never_builds`; `tests/e2e/run_steps_e2e.py` |
 | Tests written before the code: an accepted test fails before the build and passes after (so it is not vacuous), green is judged by the frozen test, a Lean check's statement and definitions cannot change, and a new example describes new behaviour | `proofs/EgmSpec.lean`: `accepted_tests_discriminate`, `vacuous_test_refused`, `green_uses_the_frozen_test`, `carried_still_discriminates`, `lean_statement_preserved`, `example_passes_iff`, `fresh_example_is_new`; `tests/e2e/run_spec_e2e.py` |
 | Model-written commands get no secrets, no network and no write access outside a scratch copy; rejected builds are reverted from git; builds wait for dependencies to be merged; one command at a time | `tests/e2e/run_safety_e2e.py` (real dsh, real git, live bubblewrap probe); `cargo test` (`safety`, `vcs`, `lock`) |

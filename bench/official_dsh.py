@@ -1,7 +1,7 @@
 """Run Google's official EGM skills (github.com/google/elephant-goldfish-model)
 inside DeepSeek Harness, and read their verdict.
 
-Installation: the upstream plugin (agents/, resources/, skills/, LICENSE) is
+Installation: the upstream plugin (agents/, resources/, skills/, docs/, LICENSE) is
 copied into `<project>/.dsh/egm/`, and a dsh patch overlay adds
 `.dsh/egm/skills` to the `skill-filesystem` plugin's `customSkillDirs`.
 Upstream skills refer to `agents/<file>.md` and `resources/...` relative to the
@@ -21,7 +21,7 @@ import subprocess
 from pathlib import Path
 
 PLUGIN_DIR = ".dsh/egm"
-UPSTREAM_PARTS = ["agents", "resources", "skills", "LICENSE"]
+UPSTREAM_PARTS = ["agents", "resources", "skills", "docs", "LICENSE"]   # skills link docs/harnesses.md since 0ea9ff6
 
 
 def install(project: Path, upstream: Path) -> Path:

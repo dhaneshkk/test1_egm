@@ -6,7 +6,7 @@
 //!   systemprompt.md, guardrails.md, LongTermMEMORY.md,
 //!   tool_descriptions/tool_guidance.md      -> "Reviewer guidance" for every persona stage
 //!   sub_agents/<stage>/AGENT.md             -> replaces that stage's persona
-//!                                              (comprehension, critic, zoom-out, readiness)
+//!                                              (comprehension, critic, zoom-out, codebase-details, readiness)
 //!
 //! Everything that decides a verdict stays in code and cannot be reached from
 //! here: the JSON answer schemas, grounding, the verifier rules, egm-dsh's own
@@ -33,6 +33,7 @@ pub fn stage_dir(stage: Stage) -> Option<&'static str> {
         Stage::Comprehension => Some("comprehension"),
         Stage::Critic => Some("critic"),
         Stage::ZoomOut => Some("zoom-out"),
+        Stage::CodebaseDetails => Some("codebase-details"),
         Stage::Readiness => Some("readiness"),
         Stage::Invariants => None,
     }
@@ -73,7 +74,7 @@ fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) -> anyhow::Result<()> {
 pub fn allowed(rel: &str) -> bool {
     GUIDANCE_FILES.contains(&rel)
         || STUBS.contains(&rel)
-        || ["comprehension", "critic", "zoom-out", "readiness"].iter().any(|s| rel == format!("sub_agents/{s}/AGENT.md"))
+        || ["comprehension", "critic", "zoom-out", "codebase-details", "readiness"].iter().any(|s| rel == format!("sub_agents/{s}/AGENT.md"))
 }
 
 /// Load and check a setup directory. Any file outside the allowed set, or over the cap, refuses the whole setup.

@@ -38,8 +38,8 @@ pub fn guidance(section: &str) -> &'static str {
         "Goals and non-goals" => "Two short lists: what this change will deliver, and what it deliberately will not (so nobody builds it by accident).",
         "Risks and mitigations" => "Each risk in bold (failure modes, security, data loss, scale limits), followed by how the design mitigates it. Say plainly when a risk is accepted rather than mitigated.",
         "Technical plan" => "A jargon-light explanation of the components involved and how they fit together. Say how existing data, files and callers are affected by the change. Leave no design decision to the implementer: name data shapes, error handling and edge-case behavior.",
-        "Alternatives considered" => "Every approach we discussed and rejected, one paragraph each, starting with the approach in bold and saying why it lost. A spec that proposes one path with no documented rejected options fails review.",
-        "Implementation map" => "A bullet list of EVERY file to create or change, each formatted exactly as: - `relative/path` — reason. Paths are relative to the repository root. If the change needs more than three files, group the bullets under `### Phase 1: name`, `### Phase 2: name`, ..., where each phase leaves the code building and its tests passing.",
+        "Alternatives considered" => "Every approach we discussed and rejected, one paragraph each, starting with the approach in bold and saying why it lost in concrete technical or scope terms (complexity, cost, performance, data risk). Never say a person rejected it unless you link their issue, discussion or PR. A spec that proposes one path with no documented rejected options fails review.",
+        "Implementation map" => "A bullet list of EVERY file to create or change, each formatted exactly as: - `relative/path` — reason. Paths are exact and relative to the repository root, because `egm-dsh build` lets the agent change only these files: no directory globs, and no extra files for adjacent refactors or new dependencies. If the change needs more than three files, group the bullets under `### Phase 1: name`, `### Phase 2: name`, ..., where each phase leaves the code building and its tests passing.",
         "Acceptance criteria" => "A bullet list. Each item states one observable behavior, then ends with `Check: ` and, in backticks, the one test that fails if the behavior breaks, as `path/to/test_file.py::TestClass::test_name` (or `path::test_name`). For an algorithmic property, use `Check: lean proofs/Name.lean#theorem_name`. Use `Check: manual — reason` only when nothing can be automated. Optionally, start an item with an ID in brackets (`[AC1]`) and end it with `Risk: low|medium|high` and `Scope:` plus the backticked code it covers (`path/file.py` or `path/file.py::function`); a seeded bug that survives in the scope of a high-risk criterion fails the evidence gate.",
         "Verification" => "Required when the project sets a Verification checklist (`egm-dsh set-verification`): define every item on it, with concrete values. egm-dsh checks each item itself.",
         "Decisions" => "Written by `egm-dsh redraft`: each question a goldfish raised and how it was settled, by the repository (with the file and its exact words) or by a person. Keep earlier entries.",
@@ -122,11 +122,27 @@ impl Doc {
             .collect()
     }
 
+    /// The Implementation map up to a `### Verification Plan` subsection. The upstream
+    /// template nests that subsection under `## Detailed Implementation Plan`; its
+    /// bullets name commands (`cargo test`), not files the build may change.
+    fn map_body(&self) -> Option<String> {
+        let body = self.section("Implementation map")?;
+        let mut out = String::new();
+        for line in body.lines() {
+            if line.trim_start().to_lowercase().starts_with("### verification") {
+                break;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        Some(out)
+    }
+
     /// Paths listed in the Implementation map: the first backticked token per
     /// bullet, or per numbered file heading in the upstream template
     /// (`#### 1. `path` (Modify)`).
     pub fn implementation_map(&self) -> Vec<String> {
-        let Some(body) = self.section("Implementation map") else { return vec![] };
+        let Some(body) = self.map_body() else { return vec![] };
         let mut out: Vec<String> = Vec::new();
         for path in body.lines().filter_map(map_item) {
             if !out.contains(&path) {
@@ -140,7 +156,7 @@ impl Doc {
     /// `### Phase N: name` heading inside the section; files listed before any
     /// phase heading, or a map with no phase headings, form one phase.
     pub fn implementation_phases(&self) -> Vec<BuildPhase> {
-        let Some(body) = self.section("Implementation map") else { return vec![] };
+        let Some(body) = self.map_body() else { return vec![] };
         let mut phases: Vec<BuildPhase> = Vec::new();
         let mut current = BuildPhase { name: "all files".into(), files: vec![] };
         for line in body.lines().map(str::trim_start) {
@@ -409,6 +425,16 @@ mod tests {
         assert!(d.section("Alternatives considered").unwrap().contains("Rejected."));
         assert_eq!(d.implementation_map(), vec!["jot/cli.py", "tests/test_tags.py"]);
         assert_eq!(d.missing_sections(), vec!["Risks and mitigations", "Acceptance criteria"]);
+    }
+
+    #[test]
+    fn upstream_verification_plan_commands_are_not_map_files() {
+        // google/elephant-goldfish-model@0ea9ff6 nests `### Verification Plan` under the
+        // implementation plan; its bullets name commands the build must not treat as files.
+        let text = "# X\n\n## Detailed Implementation Plan\n\n### Target Files to Create/Modify\n\n#### 1. `jot/cli.py` (Modify)\n\n- `jot/store.py` — also\n\n### Verification Plan\n\n- **Unit Tests**: `pytest`\n- `cargo build`\n";
+        let d = Doc { path: PathBuf::from("docs/designs/x.md"), text: text.into() };
+        assert_eq!(d.implementation_map(), vec!["jot/cli.py", "jot/store.py"]);
+        assert_eq!(d.implementation_phases(), vec![BuildPhase { name: "all files".into(), files: vec!["jot/cli.py".into(), "jot/store.py".into()] }]);
     }
 
     #[test]

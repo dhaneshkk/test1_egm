@@ -40,7 +40,7 @@ theorem frozen_spec_unchanged (s : Setup) (c : Config) : (applySetup s c).rules.
 
 /-! ## Only the prompt surface is accepted -/
 
-def stages : List String := ["comprehension", "critic", "zoom-out", "readiness"]
+def stages : List String := ["comprehension", "critic", "zoom-out", "codebase-details", "readiness"]
 def guidanceFiles : List String := ["systemprompt.md", "guardrails.md", "LongTermMEMORY.md", "tool_descriptions/tool_guidance.md"]
 
 /-- `tuning::allowed` (README stubs omitted: they are never read). -/
