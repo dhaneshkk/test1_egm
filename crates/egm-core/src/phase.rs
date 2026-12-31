@@ -86,7 +86,8 @@ impl Gate {
                 Built | Hardened => Err(Refusal::AlreadyBuilt),
             },
             Event::Review(clean) => match self.phase {
-                Built | Hardened => Ok(Gate { phase: if clean { Hardened } else { self.phase }, ..self }),
+                // a review that finds a serious problem takes `Hardened` back: the gate relies on it
+                Built | Hardened => Ok(Gate { phase: if clean { Hardened } else { Built }, ..self }),
                 Designing | Ready => Err(Refusal::ReviewBeforeBuild),
             },
         }
@@ -115,7 +116,7 @@ mod tests {
 
     /// Bounded model check: every trace of length <= 6 over the alphabet
     /// (7^6 = 117,649 traces) keeps the invariant at every prefix, and `Built`
-    /// is only ever entered from `Ready`.
+    /// is only ever entered from `Ready` by a build, or from `Hardened` by a failed review.
     #[test]
     fn invariant_holds_on_all_short_traces() {
         fn walk(g: Gate, depth: usize, checked: &mut u64) {
@@ -127,7 +128,9 @@ mod tests {
             for e in ALPHABET {
                 let next = g.step(e).unwrap_or(g);
                 if next.phase == Phase::Built && g.phase != Phase::Built {
-                    assert_eq!(g.phase, Phase::Ready, "entered Built from {g:?}");
+                    let by_build = g.phase == Phase::Ready && e == Event::Build;
+                    let by_failed_review = g.phase == Phase::Hardened && e == Event::Review(false);
+                    assert!(by_build || by_failed_review, "entered Built from {g:?} by {e:?}");
                 }
                 walk(next, depth - 1, checked);
             }
@@ -135,6 +138,14 @@ mod tests {
         let mut checked = 0;
         walk(Gate::new(1), 6, &mut checked);
         assert!(checked > 100_000);
+    }
+
+    #[test]
+    fn a_failed_review_takes_hardened_back() {
+        let built = Gate::new(1).step(Event::Goldfish(true)).unwrap().step(Event::Build).unwrap();
+        let hardened = built.step(Event::Review(true)).unwrap();
+        assert_eq!(hardened.phase, Phase::Hardened);
+        assert_eq!(hardened.step(Event::Review(false)).unwrap(), built, "a later review that finds a serious problem counts");
     }
 
     #[test]

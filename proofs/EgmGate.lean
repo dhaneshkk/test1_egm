@@ -40,7 +40,7 @@ def step (g : Gate) : Event → Gate
       | _ => g
   | .review clean =>
       match g.phase with
-      | .built | .hardened => { g with phase := if clean then .hardened else g.phase }
+      | .built | .hardened => { g with phase := if clean then .hardened else .built }
       | _ => g
 
 def run (g : Gate) : List Event → Gate
@@ -82,6 +82,12 @@ theorem build_enters_only_from_ready (g : Gate)
     (hnot : g.phase ≠ .built) (hb : (step g .build).phase = .built) : g.phase = .ready := by
   rcases g with ⟨p, d, pa⟩
   cases p <;> simp [step] at hb hnot ⊢
+
+/-- A review that finds a serious problem always ends in `built`: an earlier clean
+    review does not outlive it, so `hardened` means the last review was clean. -/
+theorem failed_review_never_hardened (g : Gate) (h : g.phase = .built ∨ g.phase = .hardened) :
+    (step g (.review false)).phase = .built := by
+  rcases h with h | h <;> simp [step, h]
 
 /-- Editing the doc after a build reopens the design: the gate must be passed again. -/
 theorem edit_reopens (g : Gate) (h : Nat) (hne : h ≠ g.doc) :
@@ -1472,6 +1478,25 @@ theorem judged_one_more_caught (k s o m : Nat) (h : judgedOk k (s + 1) o m = tru
   rw [e] at h
   exact one_more_caught_never_fails k (k + 1 + s) m h
 
+/-- A seeded bug that did not build or whose checks could not start is, like a timeout, not
+judged. `tried` is every seeded bug; the verdict is over the rest (`MutationResult::judged`). -/
+def scoredOk (tried killed timedOut notBuilt notRun minPct : Nat) : Bool :=
+  mutationOk killed (tried - timedOut - notBuilt - notRun) minPct
+
+/-- `unjudged_never_counts`: seeding more bugs that are not judged never changes the verdict. -/
+theorem unjudged_never_counts (k s t b r t' b' r' m : Nat) :
+    scoredOk (k + s + t + b + r) k t b r m = scoredOk (k + s + t' + b' + r') k t' b' r' m := by
+  unfold scoredOk
+  rw [show k + s + t + b + r - t - b - r = k + s + t' + b' + r' - t' - b' - r' by omega]
+
+/-- Compile errors alone never pass, whatever the minimum. -/
+theorem only_compile_errors_never_pass (b m : Nat) : scoredOk b 0 0 b 0 m = false := by
+  simp [scoredOk, mutationOk]
+
+/-- Counting compile errors as catches, 5 of them passed at 60%. -/
+example : mutationOk 5 5 60 = true := by decide
+example : scoredOk 5 0 0 5 0 60 = false := by decide
+
 /-- The old rule counted a timeout as a catch: 30 timeouts and no catch passed at 60%. -/
 example : mutationOk (0 + 30) (0 + 0 + 30) 60 = true := by decide
 example : judgedOk 0 0 30 60 = false := by decide
@@ -1546,6 +1571,24 @@ theorem foldl_max_mono (xs : List Nat) (a b : Nat) (h : a ≤ b) : xs.foldl max 
 /-- `tier_monotone`: one more risk signal never lowers the tier. -/
 theorem tier_monotone (xs : List Nat) (s : Nat) : tier xs ≤ tier (s :: xs) := by
   unfold tier; simp only [List.foldl_cons]; exact foldl_max_mono xs 0 (max 0 s) (Nat.zero_le _)
+
+/-- The signals `risk` raises for evidence that is missing: coverage not measured, a changed
+file the report leaves out, no seeded bug judged. Each is medium. -/
+def missingSignals (coverageMeasured : Bool) (unmeasuredFiles bugsJudged : Nat) : List Nat :=
+  (if coverageMeasured then [] else [1]) ++ (if 0 < unmeasuredFiles then [1] else []) ++ (if bugsJudged = 0 then [1] else [])
+
+/-- `missing_evidence_not_low`: with any of the three missing, whatever the other signals, the
+tier is at least medium. -/
+theorem missing_evidence_not_low (other : List Nat) (c : Bool) (u j : Nat) (h : c = false ∨ 0 < u ∨ j = 0) :
+    1 ≤ tier (missingSignals c u j ++ other) := by
+  apply tier_ge_signal
+  apply List.mem_append_left
+  unfold missingSignals
+  rcases h with h | h | h <;> simp [h]
+
+/-- With all three present they raise nothing. -/
+theorem full_evidence_raises_nothing (j : Nat) (h : 0 < j) : missingSignals true 0 j = [] := by
+  simp [missingSignals]; omega
 
 /-- Gaps in minutes, each counted at most `cap`. -/
 def counted (cap : Nat) (gaps : List Nat) : Nat := (gaps.map (fun g => min g cap)).sum

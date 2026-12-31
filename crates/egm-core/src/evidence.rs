@@ -170,6 +170,13 @@ pub struct MutationResult {
     /// Seeded bugs whose checks ran past the timeout: neither caught nor survived,
     /// and left out of the score (`EgmEvidence.timeout_never_counts`).
     pub timed_out: usize,
+    /// Seeded bugs that did not build: the compiler rejected them, no test did
+    /// (`EgmEvidence.unjudged_never_counts`).
+    #[serde(default)]
+    pub not_built: usize,
+    /// Seeded bugs whose checks could not start (a sandbox error, a missing command).
+    #[serde(default)]
+    pub not_run: usize,
     /// The mutants no test caught: where a reviewer should look.
     pub survivors: Vec<Mutant>,
     /// Seconds the unmutated checks took with a warm build cache.
@@ -181,9 +188,10 @@ pub struct MutationResult {
 }
 
 impl MutationResult {
-    /// Seeded bugs with a verdict: caught or survived. Timeouts are not judged.
+    /// Seeded bugs with a verdict: caught or survived. One that timed out, did not
+    /// build or could not run is not judged.
     pub fn judged(&self) -> usize {
-        self.tried - self.timed_out
+        self.tried - self.timed_out - self.not_built - self.not_run
     }
 
     /// killed / judged, or None when no seeded bug was judged.
@@ -210,10 +218,88 @@ pub fn mutation_ok(killed: usize, tried: usize, min_percent: u32) -> bool {
     tried > 0 && killed * 100 >= tried * min_percent as usize
 }
 
-/// Run each command in a scratch copy of `root` with `overrides` written in place.
-/// Ok(true) when every command succeeds, Ok(false) when one fails, Err on a timeout.
-/// With `cache`, the commands share that build cache (`CARGO_TARGET_DIR`), writable in the sandbox.
-pub fn passes_in_copy(safety: &crate::safety::Safety, root: &Path, overrides: &[(String, String)], cmds: &[Vec<String>], timeout: Duration, cache: Option<&Path>) -> anyhow::Result<Result<bool, ()>> {
+/// How the checks ended in one scratch copy. Only `Failed` means a check saw the bug.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunEnd {
+    Passed,
+    Failed,
+    TimedOut,
+    /// A build command failed, so no check ran.
+    NotBuilt,
+    /// A command could not start: the harness failed, not the code.
+    CouldNotRun(String),
+}
+
+/// Languages whose compiler can reject a seeded bug before any test runs, and for which
+/// egm-dsh has no build command of its own.
+const COMPILED: [&str; 14] = ["ts", "tsx", "mts", "cts", "java", "kt", "scala", "c", "cc", "cpp", "h", "hpp", "cs", "swift"];
+
+/// `cargo … test ARGS -- …` as the command that only builds those tests.
+fn cargo_no_run(cmd: &[String]) -> Option<Vec<String>> {
+    let is_cargo = cmd.first()?.rsplit('/').next() == Some("cargo");
+    if !is_cargo || cmd.iter().any(|a| a == "--doc") {
+        return None;
+    }
+    let cut = cmd.iter().position(|a| a == "--").unwrap_or(cmd.len());
+    let mut out = cmd[..cut].to_vec();
+    let at = match out.iter().position(|a| a == "nextest") {
+        Some(n) => (out.get(n + 1).map(String::as_str) == Some("run")).then_some(n + 1)?,
+        None => out.iter().position(|a| a == "test" || a == "t")?,
+    };
+    if !out.iter().any(|a| a == "--no-run") {
+        out.insert(at + 1, "--no-run".into());
+    }
+    Some(out)
+}
+
+/// The commands that must succeed before a failing check counts as a catch, so that a
+/// seeded bug the compiler rejects is not credited to the tests. `configured` wins
+/// (`none` declares that there is no build step); otherwise Rust and Go are worked out
+/// from the changed files, and another compiled language is an error naming the setting.
+pub fn build_commands(configured: &[String], cmds: &[Vec<String>], files: &[String], root: &Path) -> Result<Vec<Vec<String>>, String> {
+    if configured == ["none"] {
+        return Ok(vec![]);
+    }
+    if !configured.is_empty() {
+        return Ok(vec![configured.to_vec()]);
+    }
+    let words = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+    let ext = |f: &String| f.rsplit('/').next().and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_string()).unwrap_or_default();
+    let unknown = |f: &str| {
+        format!("`{f}` is compiled, and egm-dsh does not know how to build it, so a seeded bug the compiler rejects would look caught: set the build with `egm-dsh set-gate --mutant-build-cmd \"…\"` (or `none` if the checks have no build step)")
+    };
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for f in files {
+        let found = match ext(f).as_str() {
+            "rs" => {
+                let own: Vec<Vec<String>> = cmds.iter().filter_map(|c| cargo_no_run(c)).collect();
+                if !own.is_empty() {
+                    own
+                } else if root.join("Cargo.toml").is_file() {
+                    vec![words("cargo test --no-run")]
+                } else {
+                    return Err(unknown(f));
+                }
+            }
+            "go" if root.join("go.mod").is_file() => vec![words("go test -run ^$ ./...")],
+            "go" => return Err(unknown(f)),
+            e if COMPILED.contains(&e) => return Err(unknown(f)),
+            _ => vec![],
+        };
+        for c in found {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Run `build`, then each check, in a scratch copy of `root` with `overrides` written in
+/// place, stopping at the first that does not succeed. With `cache`, the commands share
+/// that build cache (`CARGO_TARGET_DIR`), writable in the sandbox.
+#[allow(clippy::too_many_arguments)]
+pub fn judge_in_copy(safety: &crate::safety::Safety, root: &Path, overrides: &[(String, String)], build: &[Vec<String>], checks: &[Vec<String>], timeout: Duration, cache: Option<&Path>) -> anyhow::Result<RunEnd> {
     let mode = crate::safety::effective(safety)?;
     let dir = crate::safety::scratch_copy(root, "mutant", &[])?;
     for (f, text) in overrides {
@@ -225,12 +311,13 @@ pub fn passes_in_copy(safety: &crate::safety::Safety, root: &Path, overrides: &[
         std::fs::create_dir_all(c)?;
         env.push(("CARGO_TARGET_DIR".into(), c.to_string_lossy().to_string()));
     }
-    let mut verdict = Ok(true);
-    for cmd in cmds {
+    let errors = dir.with_extension("stderr");
+    let mut verdict = RunEnd::Passed;
+    for (k, cmd) in build.iter().chain(checks).enumerate() {
         let Some((prog, args)) = cmd.split_first() else { continue };
         let mut child = crate::safety::wrap_rw(mode, &env, &dir, &extra, prog, args)
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&errors)?)
             .spawn()?;
         let start = Instant::now();
         let status = loop {
@@ -246,17 +333,23 @@ pub fn passes_in_copy(safety: &crate::safety::Safety, root: &Path, overrides: &[
         };
         match status {
             None => {
-                verdict = Err(());
+                verdict = RunEnd::TimedOut;
                 break;
             }
             Some(s) if !s.success() => {
-                verdict = Ok(false);
+                let out = std::process::Output { status: s, stdout: vec![], stderr: std::fs::read(&errors).unwrap_or_default() };
+                verdict = match crate::safety::could_not_run(&out) {
+                    Some(why) => RunEnd::CouldNotRun(format!("`{}`: {why}", cmd.join(" "))),
+                    None if k < build.len() => RunEnd::NotBuilt,
+                    None => RunEnd::Failed,
+                };
                 break;
             }
             _ => {}
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&errors);
     Ok(verdict)
 }
 
@@ -312,6 +405,9 @@ pub struct Coverage {
     pub covered: usize,
     /// file → changed lines no test ran (`EgmEvidence.uncovered_subset`).
     pub uncovered: BTreeMap<String, Vec<usize>>,
+    /// Changed files the lcov file says nothing about: not measured, which is not covered.
+    #[serde(default)]
+    pub unmeasured: Vec<String>,
 }
 
 /// Changed lines against lcov. A path in lcov may be absolute or relative; it is
@@ -319,7 +415,10 @@ pub struct Coverage {
 pub fn coverage_of(changed: &BTreeMap<String, BTreeSet<usize>>, lcov: &BTreeMap<String, BTreeMap<usize, u64>>) -> Coverage {
     let mut c = Coverage::default();
     for (file, lines) in changed {
-        let Some((_, hits)) = lcov.iter().find(|(p, _)| p.as_str() == file || p.ends_with(&format!("/{file}"))) else { continue };
+        let Some((_, hits)) = lcov.iter().find(|(p, _)| p.as_str() == file || p.ends_with(&format!("/{file}"))) else {
+            c.unmeasured.push(file.clone());
+            continue;
+        };
         for n in lines {
             if let Some(h) = hits.get(n) {
                 c.executable += 1;
@@ -389,9 +488,17 @@ pub struct RiskInput {
     pub lines_changed: usize,
     pub protected: Vec<String>,
     pub manifests: Vec<String>,
+    /// Whether coverage was measured. `false` raises the tier: no data is not good data.
+    pub coverage_measured: bool,
+    /// Changed files the coverage report says nothing about.
+    pub unmeasured_files: Vec<String>,
     pub uncovered_lines: usize,
+    /// Seeded bugs that were caught or survived. None judged raises the tier.
+    pub bugs_judged: usize,
     pub survivors: usize,
     pub gate_ok: bool,
+    /// Gate settings the branch changes against its base (`gate --base`).
+    pub rule_changes: Vec<String>,
     /// Fix-lane limits: within them a change is small.
     pub max_files: usize,
     pub max_lines: usize,
@@ -410,6 +517,19 @@ pub fn risk(r: &RiskInput) -> (Tier, Vec<String>) {
     for f in &r.manifests {
         why.push((Tier::High, format!("changes dependency manifest `{f}`")));
     }
+    for c in &r.rule_changes {
+        why.push((Tier::High, format!("changes the gate's own rules: {c}")));
+    }
+    // Evidence that is missing is a signal of its own (`EgmEvidence.missing_evidence_not_low`).
+    if !r.coverage_measured {
+        why.push((Tier::Medium, "coverage of the changed lines was not measured (`egm-dsh set-gate --coverage-cmd …`)".into()));
+    }
+    if !r.unmeasured_files.is_empty() {
+        why.push((Tier::Medium, format!("the coverage report says nothing about {}", r.unmeasured_files.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", "))));
+    }
+    if r.bugs_judged == 0 {
+        why.push((Tier::Medium, "no seeded bug was judged, so nothing shows the tests would catch a mistake here".into()));
+    }
     if r.uncovered_lines > 0 {
         why.push((Tier::Medium, format!("{} changed line(s) no test ran", r.uncovered_lines)));
     }
@@ -427,7 +547,7 @@ pub fn risk(r: &RiskInput) -> (Tier, Vec<String>) {
 pub fn routing(tier: Tier, owners: &[String]) -> String {
     match tier {
         Tier::Low => "any reviewer, including one new to this code: the evidence covers the change".into(),
-        Tier::Medium => "any team reviewer; look first at the uncovered lines and surviving seeded bugs listed above".into(),
+        Tier::Medium => "any team reviewer; look first at the uncovered lines, surviving seeded bugs and missing measurements listed above".into(),
         Tier::High if owners.is_empty() => "a code owner of the touched files".into(),
         Tier::High => format!("a code owner: {}", owners.join(", ")),
     }
@@ -561,13 +681,13 @@ mod tests {
         for kind in kinds {
             let safety = Safety { sandbox: kind, ..Safety::default() };
             let touch = vec!["sh".to_string(), "-c".to_string(), "test -n \"$CARGO_TARGET_DIR\" && touch \"$CARGO_TARGET_DIR/warm\"".to_string()];
-            let r = passes_in_copy(&safety, &root, &[], &[touch], Duration::from_secs(30), Some(&cache)).unwrap();
-            assert_eq!(r, Ok(true), "{kind:?}: the cache is set and writable");
+            let r = judge_in_copy(&safety, &root, &[], &[], &[touch], Duration::from_secs(30), Some(&cache)).unwrap();
+            assert_eq!(r, RunEnd::Passed, "{kind:?}: the cache is set and writable");
             assert!(cache.join("warm").exists(), "{kind:?}: the write lands in the shared cache, outside the scratch copy");
             std::fs::remove_file(cache.join("warm")).unwrap();
             let slow = vec!["sh".to_string(), "-c".to_string(), "sleep 5".to_string()];
-            let r = passes_in_copy(&safety, &root, &[], &[slow], Duration::from_millis(200), Some(&cache)).unwrap();
-            assert_eq!(r, Err(()), "{kind:?}: past the timeout is Err, never a pass");
+            let r = judge_in_copy(&safety, &root, &[], &[], &[slow], Duration::from_millis(200), Some(&cache)).unwrap();
+            assert_eq!(r, RunEnd::TimedOut, "{kind:?}: past the timeout is never a pass or a catch");
         }
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&cache);
@@ -619,7 +739,7 @@ mod tests {
 
     #[test]
     fn risk_takes_the_highest_signal_and_routes_by_tier() {
-        let base = RiskInput { files_changed: 1, lines_changed: 10, gate_ok: true, max_files: 2, max_lines: 40, ..Default::default() };
+        let base = RiskInput { files_changed: 1, lines_changed: 10, gate_ok: true, max_files: 2, max_lines: 40, coverage_measured: true, bugs_judged: 3, ..Default::default() };
         assert_eq!(risk(&base).0, Tier::Low);
         assert_eq!(risk(&RiskInput { uncovered_lines: 2, ..base.clone() }).0, Tier::Medium);
         assert_eq!(risk(&RiskInput { manifests: vec!["Cargo.toml".into()], uncovered_lines: 2, ..base.clone() }).0, Tier::High);
@@ -628,6 +748,62 @@ mod tests {
         let owners = codeowners("# owners\n* @all\nauth/ @sec-team\n*.sql @dba\n", &["auth/login.py".into(), "x.sql".into()]);
         assert_eq!(owners, vec!["@dba".to_string(), "@sec-team".to_string()]);
         assert!(routing(Tier::High, &owners).contains("@sec-team"));
+    }
+
+    #[test]
+    fn missing_evidence_is_never_low_risk() {
+        let full = RiskInput { files_changed: 1, lines_changed: 10, gate_ok: true, max_files: 2, max_lines: 40, coverage_measured: true, bugs_judged: 3, ..Default::default() };
+        assert_eq!(risk(&full), (Tier::Low, vec![]));
+        let tier = |r: RiskInput| risk(&r).0;
+        assert_eq!(tier(RiskInput { coverage_measured: false, ..full.clone() }), Tier::Medium, "coverage off used to read as nothing uncovered");
+        assert_eq!(tier(RiskInput { unmeasured_files: vec!["a.py".into()], ..full.clone() }), Tier::Medium);
+        assert_eq!(tier(RiskInput { bugs_judged: 0, ..full.clone() }), Tier::Medium);
+        assert_eq!(tier(RiskInput { rule_changes: vec!["gate.mutation_min".into()], ..full }), Tier::High);
+        // a changed file the lcov file never mentions is reported, not skipped
+        let ch = BTreeMap::from([("a.py".to_string(), BTreeSet::from([1])), ("b.py".to_string(), BTreeSet::from([1]))]);
+        let c = coverage_of(&ch, &parse_lcov("SF:a.py\nDA:1,1\nend_of_record\n"));
+        assert_eq!((c.executable, c.covered, c.unmeasured), (1, 1, vec!["b.py".to_string()]));
+    }
+
+    #[test]
+    fn a_bug_the_compiler_or_the_harness_rejects_is_not_a_catch() {
+        use crate::safety::{Safety, SandboxKind};
+        let m = MutationResult { tried: 10, killed: 3, not_built: 4, not_run: 1, ..Default::default() };
+        assert_eq!((m.judged(), m.score()), (5, Some(0.6)));
+        let none = MutationResult { tried: 5, not_built: 5, ..Default::default() };
+        assert!(!none.passes(0), "five compile errors used to be five catches");
+
+        let root = crate::safety::scratch_dir("judge-root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        let sh = |s: &str| vec!["sh".to_string(), "-c".to_string(), s.to_string()];
+        let safety = Safety { sandbox: SandboxKind::None, ..Safety::default() };
+        let run = |build: &[Vec<String>], checks: &[Vec<String>]| judge_in_copy(&safety, &root, &[], build, checks, Duration::from_secs(30), None).unwrap();
+        assert_eq!(run(&[sh("exit 101")], &[sh("exit 0")]), RunEnd::NotBuilt);
+        assert_eq!(run(&[sh("exit 0")], &[sh("exit 101")]), RunEnd::Failed, "it built, so the check caught it");
+        assert_eq!(run(&[], &[sh("exit 0")]), RunEnd::Passed);
+        assert!(matches!(run(&[], &[sh("no-such-command-here")]), RunEnd::CouldNotRun(_)));
+        assert!(matches!(run(&[], &[sh("echo 'bwrap: cannot mount' >&2; exit 1")]), RunEnd::CouldNotRun(_)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_commands_are_worked_out_or_asked_for() {
+        let w = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let root = crate::safety::scratch_dir("build-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let f = |s: &str| vec![s.to_string()];
+        let checks = [w("cargo test --test tags -- --exact one"), w("cargo +stable test --workspace")];
+        assert_eq!(build_commands(&[], &checks, &f("src/a.rs"), &root).unwrap(), vec![w("cargo test --no-run --test tags"), w("cargo +stable test --no-run --workspace")]);
+        assert_eq!(build_commands(&[], &[w("cargo nextest run -p x")], &f("a.rs"), &root).unwrap(), vec![w("cargo nextest run --no-run -p x")]);
+        assert!(build_commands(&[], &[w("make check")], &f("a.rs"), &root).is_err(), "no Cargo.toml and no cargo command: ask");
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        assert_eq!(build_commands(&[], &[w("make check")], &f("a.rs"), &root).unwrap(), vec![w("cargo test --no-run")]);
+        assert_eq!(build_commands(&[], &[w("pytest -q")], &f("a.py"), &root).unwrap(), Vec::<Vec<String>>::new());
+        assert!(build_commands(&[], &[w("npm test")], &f("a.ts"), &root).unwrap_err().contains("--mutant-build-cmd"));
+        assert!(build_commands(&w("none"), &[w("npm test")], &f("a.ts"), &root).unwrap().is_empty());
+        assert_eq!(build_commands(&w("npx tsc"), &[w("npm test")], &f("a.ts"), &root).unwrap(), vec![w("npx tsc")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

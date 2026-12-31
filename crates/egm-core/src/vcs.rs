@@ -115,6 +115,27 @@ fn regex_escape(s: &str) -> String {
     s.chars().map(|c| if "\\.^$|?*+()[]{}".contains(c) { format!("\\{c}") } else { c.to_string() }).collect()
 }
 
+/// The commit a ref names, or `None`. A name that looks like an option is refused.
+pub fn resolve(root: &Path, reference: &str) -> Option<String> {
+    if reference.is_empty() || reference.starts_with('-') {
+        return None;
+    }
+    git(root, &["rev-parse", "--verify", "--quiet", &format!("{reference}^{{commit}}")]).ok().map(|s| s.trim().to_string())
+}
+
+/// The newest commit both `a` and `b` contain.
+pub fn merge_base(root: &Path, a: &str, b: &str) -> Option<String> {
+    git(root, &["merge-base", a, b]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// `path` (relative to `root`) as `commit` has it. `Ok(None)`: that commit has no such file.
+pub fn file_at(root: &Path, commit: &str, path: &str) -> anyhow::Result<Option<String>> {
+    if git(root, &["ls-tree", "--name-only", commit, "--", path])?.trim().is_empty() {
+        return Ok(None);
+    }
+    git(root, &["show", &format!("{commit}:./{path}")]).map(Some)
+}
+
 /// Whether `a` is an ancestor of `b` (or the same commit).
 pub fn is_ancestor(root: &Path, a: &str, b: &str) -> bool {
     Command::new("git").args(["merge-base", "--is-ancestor", a, b]).current_dir(root).status().is_ok_and(|s| s.success())

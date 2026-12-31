@@ -585,19 +585,6 @@ pub async fn session_delete(c: &impl GenericClient, hash: &[u8]) -> anyhow::Resu
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn subjects() {
-        assert_eq!(split_subject("/egm/jot/gap-ids"), Some(("jot", "gap-ids")));
-        assert_eq!(split_subject("/egm/jot"), Some(("jot", "")));
-        assert_eq!(split_subject("/egm/jot/a/b"), None);
-        assert_eq!(split_subject("/other/jot"), None);
-    }
-}
-
 // ------------------------------------------------------------------------------------- jobs
 
 #[derive(Debug, Clone)]
@@ -722,4 +709,17 @@ pub async fn defects(c: &impl GenericClient, project: &str, feature: &str) -> an
         out.push((r.get(0), words_of(c, &data, "note").await?, r.get(2)));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subjects() {
+        assert_eq!(split_subject("/egm/jot/gap-ids"), Some(("jot", "gap-ids")));
+        assert_eq!(split_subject("/egm/jot"), Some(("jot", "")));
+        assert_eq!(split_subject("/egm/jot/a/b"), None);
+        assert_eq!(split_subject("/other/jot"), None);
+    }
 }

@@ -219,6 +219,76 @@ max_parallel = 2
             out["build-early"] = run(page, "jot-tags", "build")
             checks["A: a build before the goldfish passes fails in its job, refused by egm-dsh"] = out["build-early"].startswith("failed") \
                 and "refused" in page.inner_text("#log")
+            # J. a stepped review from the browser (`goldfish --step`), on the doc the first goldfish read
+            def step_click(page, mode="step"):
+                page.goto(f"{base}/p/jot/f/jot-tags")
+                shown = page.locator("#step-stages li.ok").count()
+                btn = page.locator(f'#step-review button[data-command="goldfish-{mode}"]')
+                label = btn.inner_text()
+                btn.click()
+                page.wait_for_url(f"{base}/p/jot/jobs/*")
+                return {"shown_before": shown, "label": label, "state": finished(page), "log": page.inner_text("#log"), "args": page.inner_text("#job-args")}
+
+            page.goto(f"{base}/p/jot/f/jot-tags")
+            stages0 = [li.get_attribute("data-stage") for li in page.locator("#step-stages li").all()]
+            checks["J: the run panel lists a stepped review's stages, none shown, no Start over yet"] = \
+                stages0 == ["zoom-out", "comprehension", "critic", "readiness"] and page.locator("#step-stages li.ok").count() == 0 \
+                and page.locator('#step-review button[data-command="goldfish-restart"]').count() == 0
+            # EGM_SHOTS=<dir>: also save the user guide's screenshots of these screens
+            shots = os.environ.get("EGM_SHOTS")
+
+            def shoot(name, selector, before=None, rows=0):
+                if not shots:
+                    return
+                web.FakeOAuth.who = "alice"
+                sctx = browser.new_context(device_scale_factor=2, viewport={"width": 1280, "height": 900})
+                sp = sctx.new_page()
+                sign_in(sp, "github")
+                sp.goto(f"{base}/p/jot/f/jot-tags")
+                if before:
+                    before(sp)
+                el = sp.locator(selector).first
+                if rows:
+                    # header and the first `rows` rows only
+                    box = el.bounding_box()
+                    end = sp.locator(f"{selector} tr").nth(rows).bounding_box()
+                    sp.screenshot(path=str(Path(shots) / name), clip={"x": box["x"], "y": box["y"], "width": box["width"], "height": end["y"] + end["height"] - box["y"]}, full_page=True)
+                else:
+                    el.screenshot(path=str(Path(shots) / name))
+                sctx.close()
+
+            stepped = []
+            while len(stepped) < 7 and not (stepped and "verdict:" in stepped[-1]["log"]):
+                stepped.append(step_click(page))
+                if sum("step 0 of" not in s["log"] for s in stepped) == 2:
+                    shoot("30-step-review.png", "#step-review")
+            ran = [s for s in stepped if "step 0 of" not in s["log"]]
+            order = ["zoom-out", "comprehension", "critic", "readiness"]
+            checks["J: each click runs one reviewer, big picture first, and the panel marks it shown"] = len(ran) == 5 and all(
+                f"step {i + 1} of 4: {name}" in ran[i]["log"] and f"Review the {'first' if i == 0 else 'next'} stage: {name}" in ran[i]["label"]
+                and ran[i]["shown_before"] == i for i, name in enumerate(order)) and all(s["state"] == "done" for s in stepped)
+            checks["J: no verdict until every stage was shown; then the button gives it"] = not any("verdict:" in s["log"] for s in stepped[:-1]) \
+                and ran[-1]["label"] == "Give the verdict" and "verdict: NOT READY" in ran[-1]["log"]
+            checks["J: the job says it was a stepped review"] = "step by step" in stepped[0]["args"]
+            page.goto(f"{base}/p/jot/f/jot-tags")
+            checks["J: the stepped verdict is a goldfish round like any other: not ready, still designing"] = "not-ready (step by step)" in page.inner_text("#reviews") \
+                and page.get_attribute("span.phase[data-phase]", "data-phase") == "designing" and page.locator("#step-stages li.ok").count() == 0
+            def run_panel(sp):
+                # from the Run heading to the end of the Cost table, as one picture
+                top, bottom = sp.locator("h2#run").bounding_box(), sp.locator("#cost-table").bounding_box()
+                sp.evaluate("([y, h]) => { const d = document.createElement('div'); d.id = 'shot-run'; d.style.cssText = `position:absolute;left:0;width:100%;top:${y}px;height:${h}px;pointer-events:none`; document.body.appendChild(d); }",
+                            [top["y"] - 8, bottom["y"] + bottom["height"] - top["y"] + 16])
+            shoot("22-run-jobs-cost.png", "#shot-run", run_panel)
+            shoot("31-reviewer-reasoning.png", "#alarm-table", lambda sp: sp.locator("#alarm-table details.detail").first.evaluate("d => d.open = true"), rows=2)
+            checks["J: the reviewer's reasoning is on the alarm, with the stage that raised it"] = "from readiness" in page.inner_text("#alarm-table") \
+                and page.locator("#alarm-table details.detail").count() >= 1 and "crashes on it or silently skips it" in page.text_content("#alarm-table")   # inside the closed <details>
+            again = step_click(page)
+            restarted = step_click(page, "restart")
+            page.goto(f"{base}/p/jot/f/jot-tags")
+            checks["J: Start over drops the stepped review and runs the first stage again"] = "step 1 of 4: zoom-out" in again["log"] \
+                and "step 1 of 4: zoom-out" in restarted["log"] and "starting over" in restarted["args"] \
+                and [li.get_attribute("data-stage") for li in page.locator("#step-stages li.ok").all()] == ["zoom-out"]
+            checks["J: a bad review mode is refused"] = post(page, "/p/jot/f/jot-tags/run", {"command": "goldfish", "mode": "--rm"}) == 400
             out["say3"] = run(page, "jot-tags", "say", "Notes saved before this change have no tags field. Treat a missing field as an empty list and never rewrite old notes, so existing files need no migration.")
             out["redraft"] = run(page, "jot-tags", "draft", sections=("Technical plan", "Acceptance criteria"))
             checks["A: a redraft of two ticked sections redrafts only those"] = "2 sections" in page.inner_text("#log") and "Technical plan" in page.inner_text("#job-args")
@@ -315,7 +385,8 @@ max_parallel = 2
             page.goto(f"{base}/p/jot")
             checks["E: a reviewer gets no New feature form"] = page.locator("#new-feature").count() == 0
             page.goto(f"{base}/p/jot/f/jot-tags")
-            checks["E: a reviewer gets no run buttons or chat box"] = page.locator("#run-buttons").count() == 0 and page.locator("#say-form").count() == 0
+            checks["E: a reviewer gets no run buttons, step-by-step review or chat box"] = page.locator("#run-buttons").count() == 0 \
+                and page.locator("#say-form").count() == 0 and page.locator("#step-review").count() == 0
             st = (post(page, "/p/jot/f/jot-tags/run", {"command": "gate"}), post(page, "/p/jot/new", {"slug": "x", "idea": "y"}))
             checks["E: a reviewer's run and new-feature requests are 403"] = st == (403, 403)
             page.goto(f"{base}/p/jot/jobs/{gate_id}")

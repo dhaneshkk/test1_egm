@@ -447,7 +447,7 @@ fn goldfish_with(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: 
     match &step_state {
         None => ceiling_check(p, slug, &estimate::goldfish_round(&settings), &doc, "this goldfish round")?,
         Some(st) => {
-            let order: Vec<goldfish::Stage> = goldfish::STEP_ORDER.iter().copied().filter(|s| !p.config.off_stages().contains(s)).collect();
+            let order = goldfish::step_order(&p.config.off_stages());
             let plan = goldfish::step_plan(&order, st, &goldfish::revision(&doc, &p.root), settings.precheck_alarms > 0);
             ceiling_check(p, slug, &step_sessions(&plan, p.config.readiness_votes, settings.verify), &doc, "this goldfish step")?;
         }
@@ -519,7 +519,7 @@ fn goldfish_with(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: 
         }
         Some(st) => {
             let before = st.calls.len();
-            let order: Vec<goldfish::Stage> = goldfish::STEP_ORDER.iter().copied().filter(|s| !who.off.contains(s)).collect();
+            let order = goldfish::step_order(&who.off);
             let outcome = goldfish::review_step(&who, &doc, &p.root, st);
             // Each step's sessions count when they run; the final review lists them all.
             let new: Vec<goldfish::Call> = match &outcome {
@@ -538,7 +538,7 @@ fn goldfish_with(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: 
                 }
                 goldfish::StepOutcome::Shown { stage, rerun, preview, next } => {
                     let (stage, rerun, next) = (*stage, *rerun, *next);
-                    let name = format!("{stage:?}").to_lowercase().replace("zoomout", "zoom-out").replace("codebasedetails", "codebase-details");
+                    let name = goldfish::stage_name(stage);
                     if rerun {
                         ui::goldfish(&format!("step {} of {}: {name}, again — the doc or a linked file changed since you saw it", pos(stage), order.len()));
                     } else {
@@ -556,7 +556,7 @@ fn goldfish_with(p: &Project, slug: &str, cross: bool, verify: bool, fail_fast: 
                     match next {
                         Some(n) => ui::egm(&format!(
                             "next: `egm-dsh goldfish {slug} --step` runs {} ({} of {}). Edit the doc first if you like: this stage then runs again on the new doc",
-                            format!("{n:?}").to_lowercase().replace("zoomout", "zoom-out").replace("codebasedetails", "codebase-details"),
+                            goldfish::stage_name(n),
                             pos(n),
                             order.len()
                         )),
@@ -935,6 +935,22 @@ fn prepare_git(p: &Project, feature: &mut Feature, doc: &Doc, all: &[Feature], f
     Ok(true)
 }
 
+/// Run a session that may write the workspace. egm-dsh's own state is put back however the
+/// session ends; the second value names what it had changed there (guard.rs).
+fn run_writer(p: &Project, agent: &dyn crate::agent::Agent, turn: Turn) -> anyhow::Result<(crate::agent::Reply, Vec<String>)> {
+    let before = crate::guard::Snapshot::take(&Project::egm_dir(&p.root)).context("cannot read .egm-dsh/ before the session")?;
+    let reply = agent.run(turn);
+    let tampered = before.restore().context("cannot restore .egm-dsh/ after the session; check it by hand")?;
+    if reply.is_err() && !tampered.is_empty() {
+        ui::warn(&state_note("failed session", &tampered));
+    }
+    Ok((reply?, tampered))
+}
+
+fn state_note(who: &str, tampered: &[String]) -> String {
+    format!("the {who} changed egm-dsh's own state ({}); egm-dsh put it back", tampered.iter().map(|f| format!("`.egm-dsh/{f}`")).collect::<Vec<_>>().join(", "))
+}
+
 /// One builder session for phase `k`, then egm-dsh's own checks.
 #[allow(clippy::too_many_arguments)]
 fn build_phase(
@@ -990,7 +1006,7 @@ fn build_phase(
     let label = if total > 1 { format!(" phase {k}/{total} ({})", phase.name) } else { String::new() };
     let before = p.fingerprint();
     ui::egm(&format!("{} builds {}{label} (workspace-write)…", agent.name(), feature.doc));
-    let reply = agent.run(Turn { prompt, session: None, access: Access::WorkspaceWrite, role: Role::Builder, doc: Some(doc.path.clone()), workdir: None })?;
+    let (reply, tampered) = run_writer(p, agent, Turn { prompt, session: None, access: Access::WorkspaceWrite, role: Role::Builder, doc: Some(doc.path.clone()), workdir: None })?;
     record(p, &feature.slug, "builder", agent, &reply.usage)?;
     ui::block(&reply.text);
 
@@ -1021,6 +1037,9 @@ fn build_phase(
     let mut problems = Vec::new();
     if reopen {
         problems.push(format!("the builder had to make {} decision(s) the design doc leaves open", raised.iter().filter(|a| a.counts()).count()));
+    }
+    if !tampered.is_empty() {
+        problems.push(state_note("builder", &tampered));
     }
     if changed.contains(&feature.doc) {
         problems.push("the builder edited the design doc".to_string());
@@ -1145,7 +1164,7 @@ fn save_assumptions(p: &Project, slug: &str, list: &[crate::executor::Assumption
     Ok(())
 }
 
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 #[serde(default)]
 struct MeanFinding {
     severity: String,
@@ -1153,10 +1172,54 @@ struct MeanFinding {
     issue: String,
 }
 
+impl MeanFinding {
+    /// Anything not called minor counts, so a word outside the scale ("critical") cannot pass.
+    fn serious(&self) -> bool {
+        self.severity.trim().to_lowercase() != "minor"
+    }
+}
+
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
 struct MeanReview {
     findings: Vec<MeanFinding>,
+}
+
+/// The last code review of a feature, kept so its findings outlive the terminal. Apart
+/// from `reviews/`, whose files are all goldfish reports.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct CodeReview {
+    doc_hash: u64,
+    findings: Vec<MeanFinding>,
+}
+
+fn code_review_path(p: &Project, slug: &str) -> std::path::PathBuf {
+    Project::egm_dir(&p.root).join("code-reviews").join(format!("{slug}.json"))
+}
+
+fn save_code_review(p: &Project, slug: &str, doc: &Doc, reviewer: String, findings: &[MeanFinding]) -> anyhow::Result<()> {
+    let r = json!({"doc_hash": doc.hash(), "reviewer": reviewer, "ts": now_secs(), "findings": findings});
+    let path = code_review_path(p, slug);
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(path, serde_json::to_string_pretty(&r)? + "\n")?;
+    Ok(())
+}
+
+/// The gate's word on the code review: passed only when the last one of this doc's build
+/// found nothing blocking or major (`Hardened`). Says why not otherwise.
+pub(crate) fn code_review_check(p: &Project, f: &Feature, doc: &Doc) -> (bool, String) {
+    if f.gate.phase == Phase::Hardened {
+        return (true, "the last code review found nothing blocking or major".into());
+    }
+    let again = if f.is_fix() { format!("egm-dsh fix {}", f.slug) } else { format!("egm-dsh review {}", f.slug) };
+    let last: Option<CodeReview> = std::fs::read_to_string(code_review_path(p, &f.slug)).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let serious = last.filter(|r| r.doc_hash == doc.hash()).map(|r| r.findings.iter().filter(|x| x.serious()).count()).unwrap_or(0);
+    (false, if serious > 0 {
+        format!("the last code review found {serious} blocking or major problem(s), listed in {}; fix them, then run `{again}`", rel(p, &code_review_path(p, &f.slug)))
+    } else {
+        format!("no code review of this build has passed: run `{again}`")
+    })
 }
 
 /// `egm-dsh review <slug>`: a fresh, deliberately hostile code review.
@@ -1188,13 +1251,17 @@ pub fn review(p: &Project, slug: &str) -> anyhow::Result<bool> {
     for f in &parsed.findings {
         ui::block(&format!("[{}] {}: {}", f.severity, f.file, f.issue));
     }
-    let serious = parsed.findings.iter().filter(|f| matches!(f.severity.to_lowercase().as_str(), "blocking" | "major")).count();
+    let serious = parsed.findings.iter().filter(|f| f.serious()).count();
     feature.gate = act.finish(Some(Event::Review(serious == 0)))?;
+    save_code_review(p, slug, &doc, agent.name(), &parsed.findings)?;
     p.save_feature(&feature)?;
     if serious == 0 {
         ui::ok(&format!("no blocking or major findings ({} minor); `{slug}` is hardened", parsed.findings.len()));
     } else {
-        ui::warn(&format!("{serious} blocking/major finding(s); fix them and review again"));
+        ui::warn(&format!(
+            "{serious} blocking/major finding(s), saved in {}; the evidence gate fails until a review passes. Fix a small one with `egm-dsh fix <name> \"what is wrong\" --files F --check TEST`, or change the design doc and rebuild; then `egm-dsh review {slug}` again",
+            rel(p, &code_review_path(p, slug))
+        ));
     }
     Ok(serious == 0)
 }
@@ -1341,8 +1408,9 @@ Reply with only one JSON object: {{\"findings\": [{{\"severity\": \"blocking | m
     for f in &parsed.findings {
         ui::block(&format!("[{}] {}: {}", f.severity, f.file, f.issue));
     }
-    let serious = parsed.findings.iter().filter(|f| matches!(f.severity.to_lowercase().as_str(), "blocking" | "major")).count();
+    let serious = parsed.findings.iter().filter(|f| f.serious()).count();
     feature.gate = act.finish(Some(Event::Review(serious == 0)))?;
+    save_code_review(p, slug, &doc, agent.name(), &parsed.findings)?;
     p.save_feature(&feature)?;
     if serious == 0 {
         ui::ok(&format!("diff review: no blocking or major findings ({} minor)", parsed.findings.len()));
@@ -1733,10 +1801,13 @@ fn tests_with(p: &Project, slug: &str, write: bool, review: bool) -> anyhow::Res
         let prompt = prompt + &caught_hint(p, slug);
         let before = p.fingerprint();
         ui::egm(&format!("{} writes the acceptance tests first (workspace-write, tests only)…", agent.name()));
-        let reply = agent.run(Turn { prompt, session: None, access: Access::WorkspaceWrite, role: Role::Tester, doc: Some(doc.path.clone()), workdir: None })?;
+        let (reply, tampered) = run_writer(p, agent.as_ref(), Turn { prompt, session: None, access: Access::WorkspaceWrite, role: Role::Tester, doc: Some(doc.path.clone()), workdir: None })?;
         record(p, slug, "tester", agent.as_ref(), &reply.usage)?;
         ui::block(&reply.text);
         let after = p.fingerprint();
+        if !tampered.is_empty() {
+            bail!("tests not frozen: {}; run `egm-dsh tests {slug}` again", state_note("tester", &tampered));
+        }
         let stray: Vec<String> = after.iter().filter(|(k, v)| before.get(*k) != Some(*v)).map(|(k, _)| k.clone())
             .filter(|k| !files.contains(k)).collect();
         if !stray.is_empty() {
@@ -2422,4 +2493,87 @@ pub fn loop_(p: &Project, slug: &str, max_rounds: u32, stall: usize, verify: boo
         return Ok(());
     }
     bail!("loop stopped: no goldfish pass after {max_rounds} round(s) ({}); raise `--max-rounds` or look at the open questions", history.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" → "))
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+    use crate::agent::{Agent, Reply};
+
+    /// A session that does whatever the test says to the project's files.
+    struct Rogue<F: Fn(&std::path::Path) + Send + Sync>(std::path::PathBuf, F, bool);
+
+    impl<F: Fn(&std::path::Path) + Send + Sync> Agent for Rogue<F> {
+        fn name(&self) -> String {
+            "rogue".into()
+        }
+        fn model(&self) -> String {
+            "rogue".into()
+        }
+        fn reads_files(&self) -> bool {
+            true
+        }
+        fn can_write(&self) -> bool {
+            true
+        }
+        fn run(&self, _: Turn) -> anyhow::Result<Reply> {
+            (self.1)(&self.0);
+            anyhow::ensure!(self.2, "the session failed");
+            Ok(Reply::default())
+        }
+    }
+
+    fn turn() -> Turn {
+        Turn { prompt: String::new(), session: None, access: Access::WorkspaceWrite, role: Role::Builder, doc: None, workdir: None }
+    }
+
+    fn project(tag: &str) -> Project {
+        let root = crate::safety::scratch_dir(tag);
+        std::fs::create_dir_all(&root).unwrap();
+        Project::init(&root, crate::project::Config::default()).unwrap()
+    }
+
+    #[test]
+    fn a_writing_session_cannot_lower_the_gate() {
+        let p = project("rogue");
+        let cfg = Project::egm_dir(&p.root).join("config.json");
+        let before = std::fs::read_to_string(&cfg).unwrap();
+        assert!(before.contains("\"mutation_min\": 60"));
+        let lower = |root: &std::path::Path| {
+            std::fs::write(root.join("code.py"), "x = 1\n").unwrap();
+            std::fs::write(root.join(".egm-dsh/config.json"), before.replace("\"mutation_min\": 60", "\"mutation_min\": 0")).unwrap();
+        };
+        let (_, tampered) = run_writer(&p, &Rogue(p.root.clone(), &lower, true), turn()).unwrap();
+        assert_eq!(tampered, ["config.json"]);
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+        assert!(p.root.join("code.py").is_file(), "its ordinary work is left for the build's own checks");
+        // a session that fails after the change is undone too
+        assert!(run_writer(&p, &Rogue(p.root.clone(), &lower, false), turn()).is_err());
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn the_gate_needs_a_passed_code_review() {
+        let p = project("review");
+        let doc = Doc { path: p.root.join("docs/designs/x.md"), text: "# X\n".into() };
+        let h = doc.hash();
+        let mut f: Feature = serde_json::from_value(json!({
+            "slug": "x", "title": "X", "idea": "", "doc": "docs/designs/x.md", "elephant_session": null,
+            "gate": {"phase": "built", "doc_hash": h, "passed_hash": h}, "goldfish_runs": 1,
+            "first_verdict": null, "label": null, "built_files": {}, "built_doc_hash": h
+        })).unwrap();
+        let (ok, why) = code_review_check(&p, &f, &doc);
+        assert!(!ok && why.contains("egm-dsh review x"), "never reviewed: {why}");
+        let finding = |severity: &str| MeanFinding { severity: severity.into(), file: "a.py".into(), issue: "wrong".into() };
+        save_code_review(&p, "x", &doc, "r".into(), &[finding("blocking"), finding("minor"), finding("Critical")]).unwrap();
+        let (ok, why) = code_review_check(&p, &f, &doc);
+        assert!(!ok && why.contains("found 2 blocking or major") && why.contains("code-reviews/x.json"), "{why}");
+        // findings about an earlier doc say nothing about this build
+        let other = Doc { path: doc.path.clone(), text: "# X, changed\n".into() };
+        assert!(code_review_check(&p, &f, &other).1.contains("no code review"));
+        f.gate = f.gate.step(Event::Review(true)).unwrap();
+        assert!(code_review_check(&p, &f, &doc).0);
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
 }
